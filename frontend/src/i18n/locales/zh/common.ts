@@ -3,6 +3,8 @@ export default {
     loading: '加载中...',
     submitting: '提交中...',
     justNow: '刚刚',
+    groupReferenceRate: '{rate}x',
+    groupBillingRateHint: '实际计费倍率 {rate}×，每笔扣费见用量明细。',
     peakRateTooltip: '高峰倍率：{window}',
     peakRateImageNote: '；token 计费的图片 token 同样适用，图片按次计费不受高峰影响',
     save: '保存',

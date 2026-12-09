@@ -6,6 +6,7 @@ import i18n, { initI18n } from './i18n'
 import { useAppStore } from '@/stores/app'
 import { updateFavicon } from '@/utils/branding'
 import { isIOSDevice } from '@/utils/device'
+import { refreshUsdCnyRate } from '@/utils/format'
 import './style.css'
 
 function initIOSViewportZoomFix() {
@@ -31,6 +32,10 @@ function initThemeClass() {
 }
 
 async function bootstrap() {
+  // Refresh published USD/CNY reference rate used across the platform.
+  await refreshUsdCnyRate().catch(error => console.error('汇率加载失败', error))
+  setInterval(() => { void refreshUsdCnyRate(true).catch(console.error) }, 5 * 60 * 1000)
+
   // Apply theme class globally before app mount to keep all routes consistent.
   initThemeClass()
   initIOSViewportZoomFix()

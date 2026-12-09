@@ -342,9 +342,7 @@
                   t("admin.groups.usageToday")
                 }}</span>
                 <span class="ml-1 font-medium text-gray-700 dark:text-gray-300"
-                  >${{
-                    formatCost(usageMap.get(row.id)?.today_cost ?? 0)
-                  }}</span
+                  >¥{{ formatAmount(formatCost(usageMap.get(row.id)?.today_cost ?? 0)) }}</span
                 >
               </div>
               <div class="text-gray-500 dark:text-gray-400">
@@ -352,9 +350,7 @@
                   t("admin.groups.usageYesterday")
                 }}</span>
                 <span class="ml-1 font-medium text-gray-700 dark:text-gray-300"
-                  >${{
-                    formatCost(usageMap.get(row.id)?.yesterday_cost ?? 0)
-                  }}</span
+                  >¥{{ formatAmount(formatCost(usageMap.get(row.id)?.yesterday_cost ?? 0)) }}</span
                 >
               </div>
               <div class="text-gray-500 dark:text-gray-400">
@@ -362,9 +358,7 @@
                   t("admin.groups.usageTotal")
                 }}</span>
                 <span class="ml-1 font-medium text-gray-700 dark:text-gray-300"
-                  >${{
-                    formatCost(usageMap.get(row.id)?.total_cost ?? 0)
-                  }}</span
+                  >¥{{ formatAmount(formatCost(usageMap.get(row.id)?.total_cost ?? 0)) }}</span
                 >
               </div>
             </div>
@@ -931,7 +925,7 @@
           </div>
           <div class="grid grid-cols-3 gap-3">
             <div>
-              <label class="input-label">1K ($)</label>
+              <label class="input-label">1K (¥)</label>
               <input
                 v-model.number="createForm.image_price_1k"
                 type="number"
@@ -942,7 +936,7 @@
               />
             </div>
             <div>
-              <label class="input-label">2K ($)</label>
+              <label class="input-label">2K (¥)</label>
               <input
                 v-model.number="createForm.image_price_2k"
                 type="number"
@@ -953,7 +947,7 @@
               />
             </div>
             <div>
-              <label class="input-label">4K ($)</label>
+              <label class="input-label">4K (¥)</label>
               <input
                 v-model.number="createForm.image_price_4k"
                 type="number"
@@ -1075,7 +1069,7 @@
           </div>
           <div class="grid grid-cols-3 gap-3">
             <div>
-              <label class="input-label">480p ($/s)</label>
+              <label class="input-label">480p (¥/秒)</label>
               <input
                 v-model.number="createForm.video_price_480p"
                 type="number"
@@ -1086,7 +1080,7 @@
               />
             </div>
             <div>
-              <label class="input-label">720p ($/s)</label>
+              <label class="input-label">720p (¥/秒)</label>
               <input
                 v-model.number="createForm.video_price_720p"
                 type="number"
@@ -1097,7 +1091,7 @@
               />
             </div>
             <div>
-              <label class="input-label">1080p ($/s)</label>
+              <label class="input-label">1080p (¥/秒)</label>
               <input
                 v-model.number="createForm.video_price_1080p"
                 type="number"
@@ -1133,7 +1127,7 @@
                   class="block"
                 >
                   <span class="mb-1 block text-xs text-gray-500 dark:text-gray-400">
-                    {{ resolution.label }} ($/s)
+                    {{ resolution.label }} (¥/秒)
                   </span>
                   <input
                     v-model.number="createForm.video_model_prices[family.key][resolution.key]"
@@ -2527,7 +2521,7 @@
           </div>
           <div class="grid grid-cols-3 gap-3">
             <div>
-              <label class="input-label">1K ($)</label>
+              <label class="input-label">1K (¥)</label>
               <input
                 v-model.number="editForm.image_price_1k"
                 type="number"
@@ -2538,7 +2532,7 @@
               />
             </div>
             <div>
-              <label class="input-label">2K ($)</label>
+              <label class="input-label">2K (¥)</label>
               <input
                 v-model.number="editForm.image_price_2k"
                 type="number"
@@ -2549,7 +2543,7 @@
               />
             </div>
             <div>
-              <label class="input-label">4K ($)</label>
+              <label class="input-label">4K (¥)</label>
               <input
                 v-model.number="editForm.image_price_4k"
                 type="number"
@@ -2671,7 +2665,7 @@
           </div>
           <div class="grid grid-cols-3 gap-3">
             <div>
-              <label class="input-label">480p ($/s)</label>
+              <label class="input-label">480p (¥/秒)</label>
               <input
                 v-model.number="editForm.video_price_480p"
                 type="number"
@@ -2682,7 +2676,7 @@
               />
             </div>
             <div>
-              <label class="input-label">720p ($/s)</label>
+              <label class="input-label">720p (¥/秒)</label>
               <input
                 v-model.number="editForm.video_price_720p"
                 type="number"
@@ -2693,7 +2687,7 @@
               />
             </div>
             <div>
-              <label class="input-label">1080p ($/s)</label>
+              <label class="input-label">1080p (¥/秒)</label>
               <input
                 v-model.number="editForm.video_price_1080p"
                 type="number"
@@ -2729,7 +2723,7 @@
                   class="block"
                 >
                   <span class="mb-1 block text-xs text-gray-500 dark:text-gray-400">
-                    {{ resolution.label }} ($/s)
+                    {{ resolution.label }} (¥/秒)
                   </span>
                   <input
                     v-model.number="editForm.video_model_prices[family.key][resolution.key]"
@@ -4192,6 +4186,7 @@
 </template>
 
 <script setup lang="ts">
+import { convertCnyToUsd, convertUsdToCny, formatAmount, ledgerAmount } from '@/utils/format'
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useAppStore } from "@/stores/app";
@@ -4238,13 +4233,12 @@ import PricingEntryCard from "@/components/admin/channel/PricingEntryCard.vue";
 import type { PricingFormEntry } from "@/components/admin/channel/types";
 import {
   apiIntervalsToForm,
+  cnyMTokToUsdPerToken,
   createDefaultTimePricingForm,
   formIntervalsToAPI,
   formReasoningEffortMultipliersToAPI,
-  mTokToPerToken,
-  perTokenToMTok,
-  toNullableNumber,
   validateReasoningEffortMultipliers,
+  usdPerTokenToCnyMTok,
 } from "@/components/admin/channel/types";
 import type { ChannelModelPricing } from "@/api/admin/channels";
 import { VueDraggable } from "vue-draggable-plus";
@@ -4338,18 +4332,18 @@ const groupPricingFromAPI = (
   (pricing || []).map((entry) => ({
     models: entry.models || [],
     billing_mode: entry.billing_mode || "token",
-    input_price: perTokenToMTok(entry.input_price),
-    output_price: perTokenToMTok(entry.output_price),
-    cache_write_price: perTokenToMTok(entry.cache_write_price),
-    cache_write_1h_price: perTokenToMTok(entry.cache_write_1h_price),
-    cache_write_12h_price: perTokenToMTok(entry.cache_write_12h_price),
-    cache_read_price: perTokenToMTok(entry.cache_read_price),
+    input_price: usdPerTokenToCnyMTok(entry.input_price),
+    output_price: usdPerTokenToCnyMTok(entry.output_price),
+    cache_write_price: usdPerTokenToCnyMTok(entry.cache_write_price),
+    cache_write_1h_price: usdPerTokenToCnyMTok(entry.cache_write_1h_price),
+    cache_write_12h_price: usdPerTokenToCnyMTok(entry.cache_write_12h_price),
+    cache_read_price: usdPerTokenToCnyMTok(entry.cache_read_price),
     reasoning_effort_multipliers: entry.reasoning_effort_multipliers
       ? { ...entry.reasoning_effort_multipliers }
       : null,
-    image_input_price: perTokenToMTok(entry.image_input_price),
-    image_output_price: perTokenToMTok(entry.image_output_price),
-    per_request_price: entry.per_request_price,
+    image_input_price: usdPerTokenToCnyMTok(entry.image_input_price),
+    image_output_price: usdPerTokenToCnyMTok(entry.image_output_price),
+    per_request_price: entry.per_request_price == null ? null : convertUsdToCny(entry.per_request_price),
     intervals: apiIntervalsToForm(entry.intervals || []),
     time_pricing: createDefaultTimePricingForm(),
   }));
@@ -4364,18 +4358,18 @@ const groupPricingToAPI = (
       platform,
       models: entry.models,
       billing_mode: entry.billing_mode,
-      input_price: mTokToPerToken(entry.input_price),
-      output_price: mTokToPerToken(entry.output_price),
-      cache_write_price: mTokToPerToken(entry.cache_write_price),
-      cache_write_1h_price: mTokToPerToken(entry.cache_write_1h_price),
-      cache_write_12h_price: mTokToPerToken(entry.cache_write_12h_price),
-      cache_read_price: mTokToPerToken(entry.cache_read_price),
+      input_price: cnyMTokToUsdPerToken(entry.input_price),
+      output_price: cnyMTokToUsdPerToken(entry.output_price),
+      cache_write_price: cnyMTokToUsdPerToken(entry.cache_write_price),
+      cache_write_1h_price: cnyMTokToUsdPerToken(entry.cache_write_1h_price),
+      cache_write_12h_price: cnyMTokToUsdPerToken(entry.cache_write_12h_price),
+      cache_read_price: cnyMTokToUsdPerToken(entry.cache_read_price),
       reasoning_effort_multipliers: formReasoningEffortMultipliersToAPI(
         entry.reasoning_effort_multipliers,
       ),
-      image_input_price: mTokToPerToken(entry.image_input_price),
-      image_output_price: mTokToPerToken(entry.image_output_price),
-      per_request_price: toNullableNumber(entry.per_request_price),
+      image_input_price: cnyMTokToUsdPerToken(entry.image_input_price),
+      image_output_price: cnyMTokToUsdPerToken(entry.image_output_price),
+      per_request_price: entry.per_request_price == null ? null : convertCnyToUsd(Number(entry.per_request_price)),
       intervals:
         entry.billing_mode === "token"
           ? []
@@ -5385,7 +5379,7 @@ const formatImagePricePreview = (value: number | string | null | undefined) => {
   if (!Number.isFinite(price) || price < 0) {
     return t("admin.groups.imagePricing.notConfigured");
   }
-  return `$${price.toFixed(6).replace(/0+$/, "").replace(/\.$/, "")}`;
+  return `¥${convertUsdToCny(price).toFixed(4).replace(/0+$/, "").replace(/\.$/, "")}`;
 };
 
 const formatVideoPricePreview = (value: number | string | null | undefined) => {
@@ -5396,7 +5390,7 @@ const formatVideoPricePreview = (value: number | string | null | undefined) => {
   if (!Number.isFinite(price) || price < 0) {
     return t("admin.groups.videoPricing.notConfigured");
   }
-  return `$${price.toFixed(6).replace(/0+$/, "").replace(/\.$/, "")}`;
+  return `¥${convertUsdToCny(price).toFixed(4).replace(/0+$/, "").replace(/\.$/, "")}`;
 };
 
 const buildImageFinalPricePreview = (form: ImagePricingFormState) => {
@@ -5605,7 +5599,7 @@ const formatCost = (cost: number): string => {
 };
 
 const formatUsd = (cost: number | null | undefined): string =>
-  `$${formatCost(cost ?? 0)}`;
+  `¥${ledgerAmount(cost ?? 0).toFixed(2)}`;
 
 const getQuotaUsageClass = (
   used: number,
@@ -5953,11 +5947,17 @@ const handleCreateGroup = async () => {
     // 媒体价格输入清空时 v-model.number 产生 ""，直接提交会被后端 *float64 反序列化拒绝（400），
     // 创建时按"未配置"（null）处理。
     requestData.image_price_1k = emptyToNull(requestData.image_price_1k);
+    if (requestData.image_price_1k != null && requestData.image_price_1k >= 0) requestData.image_price_1k = convertCnyToUsd(requestData.image_price_1k);
     requestData.image_price_2k = emptyToNull(requestData.image_price_2k);
+    if (requestData.image_price_2k != null && requestData.image_price_2k >= 0) requestData.image_price_2k = convertCnyToUsd(requestData.image_price_2k);
     requestData.image_price_4k = emptyToNull(requestData.image_price_4k);
+    if (requestData.image_price_4k != null && requestData.image_price_4k >= 0) requestData.image_price_4k = convertCnyToUsd(requestData.image_price_4k);
     requestData.video_price_480p = emptyToNull(requestData.video_price_480p);
+    if (requestData.video_price_480p != null && requestData.video_price_480p >= 0) requestData.video_price_480p = convertCnyToUsd(requestData.video_price_480p);
     requestData.video_price_720p = emptyToNull(requestData.video_price_720p);
+    if (requestData.video_price_720p != null && requestData.video_price_720p >= 0) requestData.video_price_720p = convertCnyToUsd(requestData.video_price_720p);
     requestData.video_price_1080p = emptyToNull(requestData.video_price_1080p);
+    if (requestData.video_price_1080p != null && requestData.video_price_1080p >= 0) requestData.video_price_1080p = convertCnyToUsd(requestData.video_price_1080p);
     requestData.search_price_per_1k = emptyToNull(
       requestData.search_price_per_1k,
     );
@@ -6039,14 +6039,14 @@ const handleEdit = async (group: AdminGroup) => {
   editForm.batch_image_discount_multiplier =
     group.batch_image_discount_multiplier ?? 0.5;
   editForm.batch_image_hold_multiplier = group.batch_image_hold_multiplier ?? 0.6;
-  editForm.image_price_1k = group.image_price_1k;
-  editForm.image_price_2k = group.image_price_2k;
-  editForm.image_price_4k = group.image_price_4k;
+  editForm.image_price_1k = group.image_price_1k == null ? null : convertUsdToCny(group.image_price_1k);
+  editForm.image_price_2k = group.image_price_2k == null ? null : convertUsdToCny(group.image_price_2k);
+  editForm.image_price_4k = group.image_price_4k == null ? null : convertUsdToCny(group.image_price_4k);
   editForm.video_rate_independent = group.video_rate_independent ?? false;
   editForm.video_rate_multiplier = group.video_rate_multiplier ?? 1;
-  editForm.video_price_480p = group.video_price_480p;
-  editForm.video_price_720p = group.video_price_720p;
-  editForm.video_price_1080p = group.video_price_1080p;
+  editForm.video_price_480p = group.video_price_480p == null ? null : convertUsdToCny(group.video_price_480p);
+  editForm.video_price_720p = group.video_price_720p == null ? null : convertUsdToCny(group.video_price_720p);
+  editForm.video_price_1080p = group.video_price_1080p == null ? null : convertUsdToCny(group.video_price_1080p);
   editForm.video_model_prices = createVideoModelPricesForm(
     group.video_model_prices,
   );
@@ -6320,11 +6320,17 @@ const handleUpdateGroup = async () => {
     // NULL，从而真正清除已配置的价格。
     const emptyPriceToClear = (v: any) => (v === "" || v === null ? -1 : v);
     payload.image_price_1k = emptyPriceToClear(payload.image_price_1k);
+    if (payload.image_price_1k != null && payload.image_price_1k >= 0) payload.image_price_1k = convertCnyToUsd(payload.image_price_1k);
     payload.image_price_2k = emptyPriceToClear(payload.image_price_2k);
+    if (payload.image_price_2k != null && payload.image_price_2k >= 0) payload.image_price_2k = convertCnyToUsd(payload.image_price_2k);
     payload.image_price_4k = emptyPriceToClear(payload.image_price_4k);
+    if (payload.image_price_4k != null && payload.image_price_4k >= 0) payload.image_price_4k = convertCnyToUsd(payload.image_price_4k);
     payload.video_price_480p = emptyPriceToClear(payload.video_price_480p);
+    if (payload.video_price_480p != null && payload.video_price_480p >= 0) payload.video_price_480p = convertCnyToUsd(payload.video_price_480p);
     payload.video_price_720p = emptyPriceToClear(payload.video_price_720p);
+    if (payload.video_price_720p != null && payload.video_price_720p >= 0) payload.video_price_720p = convertCnyToUsd(payload.video_price_720p);
     payload.video_price_1080p = emptyPriceToClear(payload.video_price_1080p);
+    if (payload.video_price_1080p != null && payload.video_price_1080p >= 0) payload.video_price_1080p = convertCnyToUsd(payload.video_price_1080p);
     payload.search_price_per_1k = emptyPriceToClear(
       payload.search_price_per_1k,
     );

@@ -644,6 +644,7 @@
 </template>
 
 <script setup lang="ts">
+import { ledgerAmount, ledgerInputAmount } from '@/utils/format'
 import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -651,7 +652,7 @@ import { extractApiErrorMessage } from '@/utils/apiError'
 import { adminAPI } from '@/api/admin'
 import type { Channel, ChannelModelPricing, CreateChannelRequest, UpdateChannelRequest, AccountStatsPricingRule } from '@/api/admin/channels'
 import type { PricingFormEntry } from '@/components/admin/channel/types'
-import { apiIntervalsToForm, apiTimePricingToForm, createDefaultTimePricingForm, findModelConflict, formIntervalsToAPI, formReasoningEffortMultipliersToAPI, formTimePricingToAPI, isValidPositiveMultiplier, mTokToPerToken, perTokenToMTok, validateIntervals, validateReasoningEffortMultipliers, validateTimePricing } from '@/components/admin/channel/types'
+import { apiIntervalsToForm, cnyMTokToUsdPerToken, apiTimePricingToForm, createDefaultTimePricingForm, findModelConflict, formIntervalsToAPI, formReasoningEffortMultipliersToAPI, formTimePricingToAPI, isValidPositiveMultiplier, validateIntervals, validateReasoningEffortMultipliers, validateTimePricing, usdPerTokenToCnyMTok } from '@/components/admin/channel/types'
 import type { AdminGroup, GroupPlatform } from '@/types'
 import type { Column } from '@/components/common/types'
 import { platformTextClass, platformBadgeLightClass, platformLabel as catalogPlatformLabel } from '@/utils/platformColors'
@@ -1124,16 +1125,16 @@ function accountStatsRulesToAPI(): AccountStatsPricingRule[] {
             platform: section.platform,
             models: p.models,
             billing_mode: p.billing_mode,
-            input_price: mTokToPerToken(p.input_price),
-            output_price: mTokToPerToken(p.output_price),
-            cache_write_price: mTokToPerToken(p.cache_write_price),
-            cache_write_1h_price: mTokToPerToken(p.cache_write_1h_price),
-            cache_write_12h_price: mTokToPerToken(p.cache_write_12h_price),
-            cache_read_price: mTokToPerToken(p.cache_read_price),
+            input_price: cnyMTokToUsdPerToken(p.input_price),
+            output_price: cnyMTokToUsdPerToken(p.output_price),
+            cache_write_price: cnyMTokToUsdPerToken(p.cache_write_price),
+            cache_write_1h_price: cnyMTokToUsdPerToken(p.cache_write_1h_price),
+            cache_write_12h_price: cnyMTokToUsdPerToken(p.cache_write_12h_price),
+            cache_read_price: cnyMTokToUsdPerToken(p.cache_read_price),
             reasoning_effort_multipliers: formReasoningEffortMultipliersToAPI(p.reasoning_effort_multipliers),
-            image_input_price: mTokToPerToken(p.image_input_price),
-            image_output_price: mTokToPerToken(p.image_output_price),
-            per_request_price: p.per_request_price != null && p.per_request_price !== '' ? Number(p.per_request_price) : null,
+            image_input_price: cnyMTokToUsdPerToken(p.image_input_price),
+            image_output_price: cnyMTokToUsdPerToken(p.image_output_price),
+            per_request_price: p.per_request_price != null && p.per_request_price !== '' ? ledgerInputAmount(Number(p.per_request_price)) : null,
             intervals: formIntervalsToAPI(p.intervals || []),
             time_pricing: null
           }))
@@ -1169,19 +1170,19 @@ function formToAPI(): { group_ids: number[], model_pricing: ChannelModelPricing[
         platform: section.platform,
         models: entry.models,
         billing_mode: entry.billing_mode,
-        input_price: mTokToPerToken(entry.input_price),
-        output_price: mTokToPerToken(entry.output_price),
-        cache_write_price: mTokToPerToken(entry.cache_write_price),
-        cache_write_1h_price: mTokToPerToken(entry.cache_write_1h_price),
-        cache_write_12h_price: mTokToPerToken(entry.cache_write_12h_price),
-        cache_read_price: mTokToPerToken(entry.cache_read_price),
+        input_price: cnyMTokToUsdPerToken(entry.input_price),
+        output_price: cnyMTokToUsdPerToken(entry.output_price),
+        cache_write_price: cnyMTokToUsdPerToken(entry.cache_write_price),
+        cache_write_1h_price: cnyMTokToUsdPerToken(entry.cache_write_1h_price),
+        cache_write_12h_price: cnyMTokToUsdPerToken(entry.cache_write_12h_price),
+        cache_read_price: cnyMTokToUsdPerToken(entry.cache_read_price),
         fast_multiplier: entry.fast_multiplier != null && entry.fast_multiplier !== '' ? Number(entry.fast_multiplier) : null,
         flex_multiplier: entry.flex_multiplier != null && entry.flex_multiplier !== '' ? Number(entry.flex_multiplier) : null,
         ultrafast_multiplier: entry.ultrafast_multiplier != null && entry.ultrafast_multiplier !== '' ? Number(entry.ultrafast_multiplier) : null,
         reasoning_effort_multipliers: formReasoningEffortMultipliersToAPI(entry.reasoning_effort_multipliers),
-        image_input_price: mTokToPerToken(entry.image_input_price),
-        image_output_price: mTokToPerToken(entry.image_output_price),
-        per_request_price: entry.per_request_price != null && entry.per_request_price !== '' ? Number(entry.per_request_price) : null,
+        image_input_price: cnyMTokToUsdPerToken(entry.image_input_price),
+        image_output_price: cnyMTokToUsdPerToken(entry.image_output_price),
+        per_request_price: entry.per_request_price != null && entry.per_request_price !== '' ? ledgerInputAmount(Number(entry.per_request_price)) : null,
         intervals: formIntervalsToAPI(entry.intervals || []),
         time_pricing: formTimePricingToAPI(entry.time_pricing)
       })
@@ -1266,19 +1267,19 @@ function apiToForm(channel: Channel): PlatformSection[] {
       .map(p => ({
         models: p.models || [],
         billing_mode: p.billing_mode,
-        input_price: perTokenToMTok(p.input_price),
-        output_price: perTokenToMTok(p.output_price),
-        cache_write_price: perTokenToMTok(p.cache_write_price),
-        cache_write_1h_price: perTokenToMTok(p.cache_write_1h_price),
-        cache_write_12h_price: perTokenToMTok(p.cache_write_12h_price),
-        cache_read_price: perTokenToMTok(p.cache_read_price),
+        input_price: usdPerTokenToCnyMTok(p.input_price),
+        output_price: usdPerTokenToCnyMTok(p.output_price),
+        cache_write_price: usdPerTokenToCnyMTok(p.cache_write_price),
+        cache_write_1h_price: usdPerTokenToCnyMTok(p.cache_write_1h_price),
+        cache_write_12h_price: usdPerTokenToCnyMTok(p.cache_write_12h_price),
+        cache_read_price: usdPerTokenToCnyMTok(p.cache_read_price),
         fast_multiplier: p.fast_multiplier,
         flex_multiplier: p.flex_multiplier,
         ultrafast_multiplier: p.ultrafast_multiplier,
         reasoning_effort_multipliers: p.reasoning_effort_multipliers ? { ...p.reasoning_effort_multipliers } : null,
-        image_input_price: perTokenToMTok(p.image_input_price),
-        image_output_price: perTokenToMTok(p.image_output_price),
-        per_request_price: p.per_request_price,
+        image_input_price: usdPerTokenToCnyMTok(p.image_input_price),
+        image_output_price: usdPerTokenToCnyMTok(p.image_output_price),
+        per_request_price: p.per_request_price == null ? null : ledgerAmount(p.per_request_price),
         intervals: apiIntervalsToForm(p.intervals || []),
         time_pricing: apiTimePricingToForm(p.time_pricing)
       } as PricingFormEntry))
@@ -1464,16 +1465,16 @@ function distributeRulesToPlatforms(apiRules: AccountStatsPricingRule[]) {
       pricing: (apiRule.pricing || []).map(p => ({
         models: [...(p.models || [])],
         billing_mode: p.billing_mode,
-        input_price: perTokenToMTok(p.input_price),
-        output_price: perTokenToMTok(p.output_price),
-        cache_write_price: perTokenToMTok(p.cache_write_price),
-        cache_write_1h_price: perTokenToMTok(p.cache_write_1h_price),
-        cache_write_12h_price: perTokenToMTok(p.cache_write_12h_price),
-        cache_read_price: perTokenToMTok(p.cache_read_price),
+        input_price: usdPerTokenToCnyMTok(p.input_price),
+        output_price: usdPerTokenToCnyMTok(p.output_price),
+        cache_write_price: usdPerTokenToCnyMTok(p.cache_write_price),
+        cache_write_1h_price: usdPerTokenToCnyMTok(p.cache_write_1h_price),
+        cache_write_12h_price: usdPerTokenToCnyMTok(p.cache_write_12h_price),
+        cache_read_price: usdPerTokenToCnyMTok(p.cache_read_price),
         reasoning_effort_multipliers: p.reasoning_effort_multipliers ? { ...p.reasoning_effort_multipliers } : null,
-        image_input_price: perTokenToMTok(p.image_input_price),
-        image_output_price: perTokenToMTok(p.image_output_price),
-        per_request_price: p.per_request_price,
+        image_input_price: usdPerTokenToCnyMTok(p.image_input_price),
+        image_output_price: usdPerTokenToCnyMTok(p.image_output_price),
+        per_request_price: p.per_request_price == null ? null : ledgerAmount(p.per_request_price),
         intervals: apiIntervalsToForm(p.intervals || []),
         time_pricing: createDefaultTimePricingForm()
       } as PricingFormEntry))

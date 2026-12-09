@@ -11,7 +11,10 @@
     <span :class="truncate ? 'truncate' : 'min-w-0 whitespace-normal [overflow-wrap:anywhere]'">{{ name }}</span>
     <!-- Right side label -->
     <span v-if="showLabel" :class="labelClass">
-      <template v-if="hasCustomRate">
+      <span v-if="referenceRate !== undefined && (!isSubscription || alwaysShowRate)"
+        :title="t('common.groupBillingRateHint', { rate: userRateMultiplier ?? rateMultiplier })"
+      >{{ t('common.groupReferenceRate', { rate: referenceRate }) }}</span>
+      <template v-else-if="hasCustomRate">
         <!-- 原倍率删除线 + 专属倍率高亮 -->
         <span class="line-through opacity-50 mr-0.5">{{ rateMultiplier }}x</span>
         <span class="font-bold">{{ userRateMultiplier }}x</span>
@@ -34,7 +37,10 @@ import { useAppStore } from '@/stores/app'
 import { formatPeakRateWindow, serverTimezoneLabel } from '@/utils/peak-rate'
 import PlatformIcon from './PlatformIcon.vue'
 
+import { groupReferenceRate } from '@/utils/group-display-rate'
+
 interface Props {
+  userDisplayGroupId?: number
   name: string
   platform?: GroupPlatform
   subscriptionType?: SubscriptionType
@@ -71,6 +77,8 @@ const { t } = useI18n()
 const isSubscription = computed(() => props.subscriptionType === 'subscription')
 
 // 是否有专属倍率（且与默认倍率不同）
+const referenceRate = computed(() => groupReferenceRate(props.userDisplayGroupId))
+
 const hasCustomRate = computed(() => {
   return (
     props.userRateMultiplier !== null &&

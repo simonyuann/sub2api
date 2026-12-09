@@ -1,6 +1,7 @@
 package routes
 
 import (
+	"github.com/Wei-Shaw/sub2api/internal/pkg/billingcurrency"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -8,6 +9,11 @@ import (
 
 // RegisterCommonRoutes 注册通用路由（健康检查、状态等）
 func RegisterCommonRoutes(r *gin.Engine) {
+	billingcurrency.Initialize()
+	r.GET("/api/v1/billing/currency", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, gin.H{"code": 0, "data": billingcurrency.Info()})
+	})
 	// 健康检查
 	r.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})

@@ -72,6 +72,7 @@ type GrokMediaRequestInfo struct {
 	SizeTier        string
 	AspectRatio     string
 	ImageResolution string
+	ImageQuality    string
 	Resolution      string
 	DurationSeconds int
 	InputImageURLs  []string
@@ -154,6 +155,7 @@ func parseGrokMediaJSONRequest(body []byte, info *GrokMediaRequestInfo) {
 	if info == nil {
 		return
 	}
+	info.ImageQuality = strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "quality").String()))
 	info.Model = strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	info.Prompt = strings.TrimSpace(gjson.GetBytes(body, "prompt").String())
 	info.Size = strings.TrimSpace(gjson.GetBytes(body, "size").String())
@@ -799,6 +801,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		ImageEndpoint:        usage.ImageCount > 0,
 		ImageCount:           usage.ImageCount,
 		ImageSize:            usage.ImageSize,
+		GrokImageQuality:     usage.ImageQuality,
 		ImageInputSize:       usage.ImageInputSize,
 		ImageOutputSizes:     usage.ImageOutputSizes,
 		VideoCount:           usage.VideoCount,
@@ -1212,6 +1215,7 @@ type grokMediaUsageMetadata struct {
 	ImageCount           int
 	ImageSize            string
 	ImageInputSize       string
+	ImageQuality         string
 	ImageOutputSizes     []string
 	VideoCount           int
 	VideoResolution      string
@@ -1226,6 +1230,17 @@ func grokMediaUsageFromResponse(endpoint GrokMediaEndpoint, requestInfo GrokMedi
 		meta.ImageCount = countOpenAIResponseImageOutputsFromJSONBytes(responseBody)
 		meta.ImageSize = requestInfo.SizeTier
 		meta.ImageInputSize = requestInfo.Size
+		if requestInfo.ImageResolution != "" {
+			meta.ImageInputSize = requestInfo.ImageResolution
+		} else if meta.ImageInputSize == "" {
+			meta.ImageInputSize = "1k"
+		}
+		if endpoint == GrokMediaEndpointImagesGenerations {
+			meta.ImageQuality = requestInfo.ImageQuality
+			if meta.ImageQuality == "" || meta.ImageQuality == "auto" {
+				meta.ImageQuality = "low"
+			}
+		}
 		meta.ImageOutputSizes = collectOpenAIResponseImageOutputSizesFromJSONBytes(responseBody)
 	case GrokMediaEndpointVideosGenerations, GrokMediaEndpointVideosEdits, GrokMediaEndpointVideosExtensions:
 		// Async video: capture request_id + create-time pricing params only.

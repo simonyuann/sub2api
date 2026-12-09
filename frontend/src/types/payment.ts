@@ -21,6 +21,8 @@ export type OrderStatus =
 
 export type PaymentType = 'alipay' | 'wxpay' | 'alipay_direct' | 'wxpay_direct' | 'stripe' | 'easypay' | 'airwallex'
 
+export const OFFLINE_TRANSFER_PAYMENT_TYPE = 'offline_transfer'
+
 export type OrderType = 'balance' | 'subscription'
 
 // ==================== Configuration ====================

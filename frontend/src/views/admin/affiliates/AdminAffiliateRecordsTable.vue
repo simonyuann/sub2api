@@ -184,7 +184,7 @@ import { useAppStore } from '@/stores/app'
 import { affiliatesAPI, type AffiliateInviteRecord, type AffiliateRebateRecord, type AffiliateTransferRecord, type AffiliateUserOverview, type ListAffiliateRecordsParams } from '@/api/admin/affiliates'
 import type { PaginatedResponse } from '@/types'
 import { extractI18nErrorMessage } from '@/utils/apiError'
-import { formatDateTime as formatDisplayDateTime } from '@/utils/format'
+import { formatAmount, formatDateTime as formatDisplayDateTime } from '@/utils/format'
 
 type RecordType = 'invites' | 'rebates' | 'transfers'
 type AffiliateRecord = AffiliateInviteRecord | AffiliateRebateRecord | AffiliateTransferRecord
@@ -342,10 +342,6 @@ function outflowTypeLabel(action: string | null | undefined): string {
   return action === 'withdraw'
     ? t('admin.affiliates.outflowTypes.withdraw')
     : t('admin.affiliates.outflowTypes.transfer')
-}
-
-function formatAmount(value: number | null | undefined): string {
-  return Number(value || 0).toFixed(2)
 }
 
 function formatPercent(value: number | null | undefined): string {

@@ -147,3 +147,11 @@ describe('PlazaGroupSection 高峰配置传递', () => {
     expect(wrapper.findComponent(PlazaModelPricingTable).props('peakWindow')).toBe('')
   })
 })
+
+it('keeps actual OpenAI prices when the group has a display rate', () => {
+  const wrapper = mountSection(group({ id: 4, rate_multiplier: 0.22, user_rate_multiplier: 0.18 }))
+  expect(wrapper.findComponent(PlazaModelPricingTable).props()).toMatchObject({
+    rateMultiplier: 0.22,
+    userRateMultiplier: 0.18,
+  })
+})

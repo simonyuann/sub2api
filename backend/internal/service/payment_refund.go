@@ -54,7 +54,7 @@ func (s *PaymentService) getOrderProviderInstance(ctx context.Context, o *dbent.
 // Refunds must be pinned to an explicit historical binding, so legacy
 // "best-effort" provider guessing is intentionally not allowed here.
 func (s *PaymentService) getRefundOrderProviderInstance(ctx context.Context, o *dbent.PaymentOrder) (*dbent.PaymentProviderInstance, error) {
-	if s == nil || s.entClient == nil || o == nil {
+	if s == nil || s.entClient == nil || o == nil || o.PaymentType == OfflineTransferPaymentType {
 		return nil, nil
 	}
 

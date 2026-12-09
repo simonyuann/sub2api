@@ -903,6 +903,11 @@ idempotency:
 # Concurrency Wait Configuration
 # 并发等待配置
 # =============================================================================
+cluster:
+  # For shared Redis, set one primary and use replica on additional gateways.
+  # 单机默认 standalone。共享 Redis 时选择一台 primary，其余网关设置为 replica。
+  role: standalone
+
 concurrency:
   # SSE ping interval during concurrency wait (seconds); 0 disables pings to avoid committing HTTP status early
   # 并发等待期间的 SSE ping 间隔（秒）；0 禁用 ping，避免提前写入 HTTP 状态码

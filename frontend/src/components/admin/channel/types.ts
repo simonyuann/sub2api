@@ -1,3 +1,4 @@
+import { convertCnyToUsd, convertUsdToCny } from '@/utils/format'
 import type { BillingMode, ChannelTimePricing, PricingInterval } from '@/api/admin/channels'
 import { REASONING_EFFORT_LEVELS } from '@/constants/channel'
 
@@ -216,6 +217,18 @@ export function mTokToPerToken(val: number | string | null | undefined): number 
   return num === null ? null : parseFloat((num / MTOK).toPrecision(10))
 }
 
+
+/** Admin prices are entered in CNY per million; API/backend continues storing USD per token. */
+export function cnyMTokToUsdPerToken(val: number | string | null | undefined): number | null {
+  const num = toNullableNumber(val)
+  return num === null ? null : parseFloat((convertCnyToUsd(num) / MTOK).toPrecision(10))
+}
+
+export function usdPerTokenToCnyMTok(val: number | null | undefined): number | null {
+  if (val === null || val === undefined) return null
+  return parseFloat(convertUsdToCny(val * MTOK).toPrecision(10))
+}
+
 /** 后端存储值(per-token) → 前端显示值($/MTok) */
 export function perTokenToMTok(val: number | null | undefined): number | null {
   if (val === null || val === undefined) return null
@@ -228,17 +241,17 @@ export function apiIntervalsToForm(intervals: PricingInterval[]): IntervalFormEn
     min_tokens: iv.min_tokens,
     max_tokens: iv.max_tokens,
     tier_label: iv.tier_label || '',
-    input_price: perTokenToMTok(iv.input_price),
-    output_price: perTokenToMTok(iv.output_price),
-    cache_write_price: perTokenToMTok(iv.cache_write_price),
-    cache_write_1h_price: perTokenToMTok(iv.cache_write_1h_price),
-    cache_write_12h_price: perTokenToMTok(iv.cache_write_12h_price),
-    cache_read_price: perTokenToMTok(iv.cache_read_price),
+    input_price: usdPerTokenToCnyMTok(iv.input_price),
+    output_price: usdPerTokenToCnyMTok(iv.output_price),
+    cache_write_price: usdPerTokenToCnyMTok(iv.cache_write_price),
+    cache_write_1h_price: usdPerTokenToCnyMTok(iv.cache_write_1h_price),
+    cache_write_12h_price: usdPerTokenToCnyMTok(iv.cache_write_12h_price),
+    cache_read_price: usdPerTokenToCnyMTok(iv.cache_read_price),
     input_multiplier: iv.input_multiplier,
     output_multiplier: iv.output_multiplier,
     cache_write_multiplier: iv.cache_write_multiplier,
     cache_read_multiplier: iv.cache_read_multiplier,
-    per_request_price: iv.per_request_price,
+    per_request_price: iv.per_request_price == null ? null : convertUsdToCny(iv.per_request_price),
     sort_order: iv.sort_order
   }))
 }
@@ -248,17 +261,17 @@ export function formIntervalsToAPI(intervals: IntervalFormEntry[]): PricingInter
     min_tokens: iv.min_tokens,
     max_tokens: iv.max_tokens,
     tier_label: iv.tier_label,
-    input_price: mTokToPerToken(iv.input_price),
-    output_price: mTokToPerToken(iv.output_price),
-    cache_write_price: mTokToPerToken(iv.cache_write_price),
-    cache_write_1h_price: mTokToPerToken(iv.cache_write_1h_price),
-    cache_write_12h_price: mTokToPerToken(iv.cache_write_12h_price),
-    cache_read_price: mTokToPerToken(iv.cache_read_price),
+    input_price: cnyMTokToUsdPerToken(iv.input_price),
+    output_price: cnyMTokToUsdPerToken(iv.output_price),
+    cache_write_price: cnyMTokToUsdPerToken(iv.cache_write_price),
+    cache_write_1h_price: cnyMTokToUsdPerToken(iv.cache_write_1h_price),
+    cache_write_12h_price: cnyMTokToUsdPerToken(iv.cache_write_12h_price),
+    cache_read_price: cnyMTokToUsdPerToken(iv.cache_read_price),
     input_multiplier: toNullableNumber(iv.input_multiplier),
     output_multiplier: toNullableNumber(iv.output_multiplier),
     cache_write_multiplier: toNullableNumber(iv.cache_write_multiplier),
     cache_read_multiplier: toNullableNumber(iv.cache_read_multiplier),
-    per_request_price: toNullableNumber(iv.per_request_price),
+    per_request_price: iv.per_request_price == null || iv.per_request_price === '' ? null : convertCnyToUsd(Number(iv.per_request_price)),
     sort_order: iv.sort_order
   }))
 }

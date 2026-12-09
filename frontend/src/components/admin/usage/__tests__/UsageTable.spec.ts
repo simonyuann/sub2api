@@ -380,44 +380,49 @@ describe('admin UsageTable tooltip', () => {
     expect(text).toContain('Account rate')
     expect(text).toContain('User billed')
     expect(text).toContain('Account billed')
-    expect(text).toContain('$0.092883')
-    expect(text).toContain('$5.0000 / 1M tokens')
-    expect(text).toContain('$30.0000 / 1M tokens')
-    expect(text).toContain('$0.069568')
+    expect(text).toContain('¥0.0929')
+    expect(text).toContain('¥5.0000 / 1M tokens')
+    expect(text).toContain('¥30.0000 / 1M tokens')
+    expect(text).toContain('¥0.0696')
   })
 
-  it.each(['token', 'image', 'per_request'])('keeps eight decimal places in %s cost details', async (billingMode) => {
+  it.each([
+    ['token', 0.13, '¥0.1300'],
+    ['image', 0.16, '¥0.1600'],
+    ['per_request', 0.13, '¥0.1300'],
+  ] as const)('shows four decimal places in %s rows and cost details', async (billingMode, actualCost, expected) => {
     const row = {
       ...baseImageRow,
       billing_mode: billingMode,
       image_count: billingMode === 'image' ? 2 : 0,
-      input_cost: 0.00000001,
-      image_input_cost: 0.00000002,
-      output_cost: 0.00000003,
-      image_output_cost: 0.00000004,
-      cache_creation_cost: 0.00000005,
-      cache_read_cost: 0.00000006,
-      total_cost: 0.00000022,
-      actual_cost: 0.00000042,
-      account_stats_cost: 0.00000012,
+      input_cost: 0.00014,
+      image_input_cost: 0.00026,
+      output_cost: 0.01006,
+      image_output_cost: 0.02006,
+      cache_creation_cost: 0.000034,
+      cache_read_cost: 0.00066,
+      total_cost: 0.26,
+      actual_cost: actualCost,
+      account_stats_cost: 0.10004,
       account_rate_multiplier: 1.5,
     }
     const wrapper = mount(UsageTable, {
       props: { data: [row], loading: false, columns: [] },
       global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
     })
+    expect(wrapper.find('[data-request-id]').findAll('span').some(span => span.text() === expected)).toBe(true)
     const triggers = wrapper.findAll('.group.relative')
     await triggers[triggers.length - 1].trigger('mouseenter')
     const amounts = wrapper.get('.fixed').findAll('span').map(span => span.text())
     expect(amounts).toEqual(expect.arrayContaining([
-      '$0.00000001', '$0.00000002', '$0.00000003', '$0.00000004',
-      '$0.00000005', '$0.00000006', '$0.00000022', '$0.00000042', '$0.00000018',
+      '¥0.0001', '¥0.0003', '¥0.0101', '¥0.0201',
+      '¥0.0000', '¥0.0007', '¥0.2600', expected, '¥0.1501',
     ]))
-    if (billingMode === 'image') expect(amounts).toContain('$0.00000011')
+    if (billingMode === 'image') expect(amounts).toContain('¥0.1300')
     wrapper.unmount()
   })
 
-  it('uses eight decimal places for missing cost values', async () => {
+  it('uses four decimal places for missing cost values', async () => {
     const wrapper = mount(UsageTable, {
       props: {
         data: [{ ...baseImageRow, billing_mode: 'per_request', image_count: 0, total_cost: undefined, actual_cost: undefined }],
@@ -428,8 +433,8 @@ describe('admin UsageTable tooltip', () => {
     })
     const triggers = wrapper.findAll('.group.relative')
     await triggers[triggers.length - 1].trigger('mouseenter')
-    const amounts = wrapper.get('.fixed').findAll('span').map(span => span.text()).filter(text => text.startsWith('$'))
-    expect(amounts).toEqual(['$0.00000000', '$0.00000000', '$0.00000000', '$0.00000000'])
+    const amounts = wrapper.get('.fixed').findAll('span').map(span => span.text()).filter(text => text.startsWith('¥'))
+    expect(amounts).toEqual(['¥0.0000', '¥0.0000', '¥0.0000', '¥0.0000'])
     wrapper.unmount()
   })
 

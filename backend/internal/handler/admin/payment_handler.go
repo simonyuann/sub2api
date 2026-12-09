@@ -5,7 +5,9 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
@@ -69,6 +71,26 @@ func (h *PaymentHandler) ListOrders(c *gin.Context) {
 		return
 	}
 	response.Paginated(c, sanitizeAdminPaymentOrdersForResponse(orders), int64(total), page, pageSize)
+}
+
+// RecordOfflineTransfer registers a received transfer and credits the user's balance.
+func (h *PaymentHandler) RecordOfflineTransfer(c *gin.Context) {
+	subject, ok := middleware.GetAuthSubjectFromContext(c)
+	if !ok || subject.UserID <= 0 || adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+		response.Forbidden(c, "administrator account required")
+		return
+	}
+	var req service.OfflineTransferRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "invalid offline transfer details")
+		return
+	}
+	order, err := h.paymentService.RecordOfflineTransfer(c.Request.Context(), req, subject.UserID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, sanitizeAdminPaymentOrderForResponse(order))
 }
 
 // GetOrderDetail returns detailed information about a single order.

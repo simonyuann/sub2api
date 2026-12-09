@@ -1,3 +1,5 @@
+import { convertUsdToCny } from '@/utils/format'
+
 export const imagePricingPlatforms = new Set([
   "antigravity",
   "composite",
@@ -64,7 +66,7 @@ export const getImagePricePlaceholder = (
   tier: ImagePricingTierKey,
 ): string => {
   const card = defaultImagePricePlaceholders[platform] ?? defaultImagePricePlaceholders.default;
-  return card[tier];
+  return convertUsdToCny(Number(card[tier])).toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
 };
 
 export const getVideoPricePlaceholder = (
@@ -72,7 +74,7 @@ export const getVideoPricePlaceholder = (
   tier: VideoPricingTierKey,
 ): string => {
   const card = defaultVideoPricePlaceholders[platform];
-  return card?.[tier] ?? "";
+  return card?.[tier] ? convertUsdToCny(Number(card[tier])).toFixed(4).replace(/0+$/, '').replace(/\.$/, '') : "";
 };
 
 export const getDefaultImagePreviewPrice = (

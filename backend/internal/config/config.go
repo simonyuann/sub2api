@@ -68,7 +68,19 @@ const DefaultUpstreamResponseReadMaxBytes int64 = 128 * 1024 * 1024
 // 可通过 gateway.models_list_read_max_bytes 配置项覆盖。
 const DefaultModelsListReadMaxBytes int64 = 8 * 1024 * 1024
 
+const (
+	ClusterRoleStandalone = "standalone"
+	ClusterRolePrimary    = "primary"
+	ClusterRoleReplica    = "replica"
+)
+
+type ClusterConfig struct {
+	Role string `mapstructure:"role"`
+}
+
 type Config struct {
+	Cluster ClusterConfig `mapstructure:"cluster"`
+
 	Server                  ServerConfig                  `mapstructure:"server"`
 	Log                     LogConfig                     `mapstructure:"log"`
 	CORS                    CORSConfig                    `mapstructure:"cors"`
@@ -2742,6 +2754,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.user_message_queue.cleanup_interval_seconds", 60)
 
 	viper.SetDefault("gateway.tls_fingerprint.enabled", true)
+	viper.SetDefault("cluster.role", ClusterRoleStandalone)
 	viper.SetDefault("concurrency.ping_interval", 10)
 
 	// TokenRefresh
@@ -2854,6 +2867,11 @@ func setEnvReachableDefaults() {
 }
 
 func (c *Config) Validate() error {
+	switch c.Cluster.Role {
+	case "", ClusterRoleStandalone, ClusterRolePrimary, ClusterRoleReplica:
+	default:
+		return fmt.Errorf("invalid cluster.role %q (expected standalone, primary, or replica)", c.Cluster.Role)
+	}
 	if c.Gateway.MinOutputTokens < 16 {
 		return fmt.Errorf("gateway.min_output_tokens must be at least 16")
 	}

@@ -239,7 +239,7 @@
                 {{ official(iv.input_price) }}
               </div>
             </template>
-            <template v-else>{{ official(m.official_pricing?.input_price) }}</template>
+            <template v-else>{{ officialRef(m, m.official_pricing?.input_price, m.pricing?.input_price, period) }}</template>
           </td>
           <td class="px-3 py-2.5 align-middle font-mono text-xs text-gray-500 dark:text-dark-400">
             <template v-if="officialIntervals(m).length">
@@ -252,7 +252,7 @@
                 {{ official(iv.output_price) }}
               </div>
             </template>
-            <template v-else>{{ official(m.official_pricing?.output_price) }}</template>
+            <template v-else>{{ officialRef(m, m.official_pricing?.output_price, m.pricing?.output_price, period) }}</template>
           </td>
           <td class="px-3 py-2.5 align-middle">
             <template v-if="hasTierCachePricing(officialIntervals(m))">
@@ -284,9 +284,9 @@
             >
               <div>
                 <span class="mr-1 font-sans font-normal text-gray-400 dark:text-dark-500">{{ t('modelPlaza.table.cacheWrite') }}</span>
-                {{ official(m.official_pricing.cache_write_price)
+                {{ officialRef(m, m.official_pricing.cache_write_price, m.pricing?.cache_write_price, period)
                 }}<template v-if="m.official_pricing.cache_write_1h_price != null"
-                  ><span class="font-sans text-gray-400 dark:text-dark-500"> (1h </span>{{ official(m.official_pricing.cache_write_1h_price)
+                  ><span class="font-sans text-gray-400 dark:text-dark-500"> (1h </span>{{ officialRef(m, m.official_pricing.cache_write_1h_price, m.pricing?.cache_write_1h_price, period)
                   }}<span class="font-sans text-gray-400 dark:text-dark-500">)</span></template
                 ><template v-if="m.official_pricing.cache_write_12h_price != null"
                   ><span class="font-sans text-gray-400 dark:text-dark-500"> (12h </span>{{ official(m.official_pricing.cache_write_12h_price)
@@ -295,7 +295,7 @@
               </div>
               <div>
                 <span class="mr-1 font-sans font-normal text-gray-400 dark:text-dark-500">{{ t('modelPlaza.table.cacheRead') }}</span>
-                {{ official(m.official_pricing.cache_read_price) }}
+                {{ officialRef(m, m.official_pricing.cache_read_price, m.pricing?.cache_read_price, period) }}
               </div>
             </div>
             <span v-else class="text-gray-400 dark:text-dark-500">-</span>
@@ -334,6 +334,7 @@ import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import { useClipboard } from '@/composables/useClipboard'
 import { formatScaled, resolveIntervalPrices } from '@/utils/pricing'
+import { convertCnyToUsd, usdCnyRate } from '@/utils/format'
 import { platformAccentColor, platformBadgeLightClass, platformLabel } from '@/utils/platformColors'
 import {
   BILLING_MODE_TOKEN,
@@ -448,11 +449,19 @@ function periodRate(period: PlazaTimePricingPeriod): number {
   return Math.round(effectiveRate.value * period.multiplier * 1000) / 1000
 }
 
-/** 实付价 = 渠道单价 × 生效倍率(时段行再乘时段倍率),按 $/1M token 展示。 */
+/**
+ * 后端实付价按账本币种(CNY)返回；广场统一以美元展示，因此这里换算回 USD。
+ * 汇率未加载时按原值处理，避免渲染报错。
+ */
+function ledgerToUsd(value: number): number {
+  return usdCnyRate.value > 0 ? convertCnyToUsd(value) : value
+}
+
+/** 实付价 = 渠道单价 × 生效倍率(时段行再乘时段倍率)，按 $/1M token 展示。 */
 function paidPerMillion(value: number | null | undefined, period: PlazaTimePricingPeriod | null = null): string {
   if (value == null) return '-'
   const rate = period ? periodRate(period) : effectiveRate.value
-  return formatScaled(value * rate, PER_MILLION, MIN_DECIMALS)
+  return formatScaled(ledgerToUsd(value * rate), PER_MILLION, MIN_DECIMALS, 'USD')
 }
 
 /** 图片和视频分别使用对应的独立倍率开关。 */
@@ -471,16 +480,31 @@ function requestRate(m: PlazaModel): number {
     : effectiveRate.value
 }
 
-/** 非 token 单价乘该行生效倍率，不换算为每百万 token。 */
+/** 非 token 单价乘该行生效倍率，不换算为每百万 token；账本价换算回 USD 展示。 */
 function paidRequestPrice(m: PlazaModel, value: number | null | undefined): string {
   if (value == null) return '-'
-  return formatScaled(value * requestRate(m), 1, MIN_DECIMALS)
+  return formatScaled(ledgerToUsd(value * requestRate(m)), 1, MIN_DECIMALS, 'USD')
 }
 
-/** 官方参考价不乘倍率。 */
+/** 官方参考价(目录价，USD)不乘倍率。 */
 function official(value: number | null | undefined): string {
   if (value == null) return '-'
-  return formatScaled(value, PER_MILLION, MIN_DECIMALS)
+  return formatScaled(value, PER_MILLION, MIN_DECIMALS, 'USD')
+}
+
+/**
+ * 官方参考价列：
+ * - DeepSeek 分组：不另列目录官方价，直接与实际价保持一致；
+ * - 其它平台：显示目录官方价（USD）。
+ */
+function officialRef(
+  m: PlazaModel,
+  officialValue: number | null | undefined,
+  paidLedgerValue: number | null | undefined,
+  period: PlazaTimePricingPeriod | null = null
+): string {
+  if (m.platform === 'deepseek') return paidPerMillion(paidLedgerValue, period)
+  return official(officialValue)
 }
 
 /** 非 token 计费的单位后缀:按图片 → “/ 张”,按次 → “/ 次”。 */

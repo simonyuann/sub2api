@@ -85,6 +85,17 @@ export const adminPaymentAPI = {
 
   // ==================== Orders ====================
 
+  recordOfflineTransfer(data: {
+    user_id: number
+    credited_amount: number
+    received_amount: number
+    transfer_reference: string
+    received_at?: string
+    notes: string
+  }) {
+    return apiClient.post<PaymentOrder>('/admin/payment/orders/offline-transfer', data)
+  },
+
   /** Get all orders (paginated, with filters) */
   getOrders(params?: {
     page?: number

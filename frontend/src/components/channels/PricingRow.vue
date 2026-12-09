@@ -15,11 +15,13 @@ const props = withDefaults(
     value: number | null
     unit: string
     scale: number
+    /** 展示货币：模型目录价以 USD 存储，可用渠道页展示原始美元价格。 */
+    currency?: 'CNY' | 'USD'
   }>(),
-  { value: null }
+  { value: null, currency: 'USD' }
 )
 
 const display = computed(() =>
-  props.value == null ? '-' : `${formatScaled(props.value, props.scale)} ${props.unit}`
+  props.value == null ? '-' : `${formatScaled(props.value, props.scale, 0, props.currency)} ${props.unit}`
 )
 </script>

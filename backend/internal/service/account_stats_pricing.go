@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/billingcurrency"
 	"strings"
 	"time"
 )
@@ -55,6 +56,9 @@ func resolveAccountStatsCost(
 
 	// 优先级 1：自定义规则（始终尝试）
 	if cost := tryCustomRules(channel, accountID, groupID, platform, upstreamModel, tokens, requestCount, reasoningEffort); cost != nil {
+		if billingcurrency.Enabled() {
+			*cost *= billingcurrency.At(pricingAt).Rate
+		}
 		return cost
 	}
 

@@ -33,7 +33,8 @@
               <td class="px-3 py-2">
                 <div class="flex items-center gap-1">
                   <input
-                    v-model.number="row.daily_limit_usd"
+                    :value="row.daily_limit_usd == null ? '' : ledgerAmount(row.daily_limit_usd)"
+                    @input="row.daily_limit_usd = ($event.target as HTMLInputElement).value === '' ? null : ledgerInputAmount(Number(($event.target as HTMLInputElement).value))"
                     type="number"
                     min="0"
                     step="0.01"
@@ -52,7 +53,8 @@
               <td class="px-3 py-2">
                 <div class="flex items-center gap-1">
                   <input
-                    v-model.number="row.weekly_limit_usd"
+                    :value="row.weekly_limit_usd == null ? '' : ledgerAmount(row.weekly_limit_usd)"
+                    @input="row.weekly_limit_usd = ($event.target as HTMLInputElement).value === '' ? null : ledgerInputAmount(Number(($event.target as HTMLInputElement).value))"
                     type="number"
                     min="0"
                     step="0.01"
@@ -71,7 +73,8 @@
               <td class="px-3 py-2">
                 <div class="flex items-center gap-1">
                   <input
-                    v-model.number="row.monthly_limit_usd"
+                    :value="row.monthly_limit_usd == null ? '' : ledgerAmount(row.monthly_limit_usd)"
+                    @input="row.monthly_limit_usd = ($event.target as HTMLInputElement).value === '' ? null : ledgerInputAmount(Number(($event.target as HTMLInputElement).value))"
                     type="number"
                     min="0"
                     step="0.01"
@@ -88,7 +91,7 @@
                 </div>
               </td>
               <td class="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
-                {{ formatUsage(row.daily_usage_usd) }} / {{ formatUsage(row.weekly_usage_usd) }} / {{ formatUsage(row.monthly_usage_usd) }}
+                ¥{{ formatUsage(row.daily_usage_usd) }} / ¥{{ formatUsage(row.weekly_usage_usd) }} / ¥{{ formatUsage(row.monthly_usage_usd) }}
               </td>
             </tr>
           </tbody>
@@ -115,6 +118,7 @@
 </template>
 
 <script setup lang="ts">
+import { ledgerAmount, ledgerInputAmount } from '@/utils/format'
 import { ref, reactive, watch, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -181,9 +185,9 @@ function normalize(items: PlatformQuotaItem[]): QuotaRow[] {
     if (!it) return emptyRow(p)
     return {
       platform: p,
-      daily_limit_usd: it.daily_limit_usd ?? null,
-      weekly_limit_usd: it.weekly_limit_usd ?? null,
-      monthly_limit_usd: it.monthly_limit_usd ?? null,
+      daily_limit_usd: it.daily_limit_usd == null ? null : ledgerAmount(it.daily_limit_usd),
+      weekly_limit_usd: it.weekly_limit_usd == null ? null : ledgerAmount(it.weekly_limit_usd),
+      monthly_limit_usd: it.monthly_limit_usd == null ? null : ledgerAmount(it.monthly_limit_usd),
       daily_usage_usd: it.daily_usage_usd ?? 0,
       weekly_usage_usd: it.weekly_usage_usd ?? 0,
       monthly_usage_usd: it.monthly_usage_usd ?? 0,
@@ -210,7 +214,7 @@ function normalize(items: PlatformQuotaItem[]): QuotaRow[] {
 
 function formatUsage(n: number): string {
   if (n == null || Number.isNaN(n)) return '-'
-  return n.toFixed(2)
+  return ledgerAmount(n).toFixed(2)
 }
 
 async function load() {
@@ -267,9 +271,9 @@ async function onSave() {
   try {
     const payload = quotas.value.map((r) => ({
       platform: r.platform,
-      daily_limit_usd: normalizeLimit(r.daily_limit_usd),
-      weekly_limit_usd: normalizeLimit(r.weekly_limit_usd),
-      monthly_limit_usd: normalizeLimit(r.monthly_limit_usd),
+      daily_limit_usd: normalizeLimit(r.daily_limit_usd) == null ? null : ledgerInputAmount(normalizeLimit(r.daily_limit_usd)!),
+      weekly_limit_usd: normalizeLimit(r.weekly_limit_usd) == null ? null : ledgerInputAmount(normalizeLimit(r.weekly_limit_usd)!),
+      monthly_limit_usd: normalizeLimit(r.monthly_limit_usd) == null ? null : ledgerInputAmount(normalizeLimit(r.monthly_limit_usd)!),
     }))
     await adminAPI.users.updatePlatformQuotas(props.user.id, payload)
     appStore.showSuccess(t('admin.users.platformQuota.updateSuccess'))

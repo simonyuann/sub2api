@@ -288,6 +288,7 @@ type OpenAIForwardResult struct {
 	// 只对这类请求生效，混合 Responses/Chat/WS 请求仍按 token 计费。
 	ImageEndpoint      bool
 	ImageSize          string
+	GrokImageQuality   string
 	ImageInputSize     string
 	ImageOutputSize    string
 	ImageOutputSizes   []string

@@ -44,6 +44,15 @@ const stats = {
 }
 
 describe('UsageStatsCards', () => {
+  it('shows the actual, account and standard fees to four decimal places', () => {
+    const wrapper = mount(UsageStatsCards, {
+      props: { stats: { ...stats, total_actual_cost: 0.16, total_account_cost: 0.13, total_cost: 1234 } },
+      global: { stubs: { Icon: true } },
+    })
+    const text = wrapper.text()
+    for (const amount of ['¥0.1600', '¥0.1300', '¥1234.0000']) expect(text).toContain(amount)
+  })
+
   it('shows cache token breakdown values', () => {
     const wrapper = mount(UsageStatsCards, {
       props: {

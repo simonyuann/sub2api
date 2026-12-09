@@ -96,6 +96,7 @@
                   class="inline-flex flex-wrap items-center gap-1"
                 >
                   <GroupBadge
+                    :user-display-group-id="g.id"
                     :name="g.name"
                     :platform="g.platform as GroupPlatform"
                     :subscription-type="(g.subscription_type || 'standard') as SubscriptionType"
@@ -130,6 +131,7 @@
                   class="inline-flex flex-wrap items-center gap-1"
                 >
                   <GroupBadge
+                    :user-display-group-id="g.id"
                     :name="g.name"
                     :platform="g.platform as GroupPlatform"
                     :subscription-type="(g.subscription_type || 'standard') as SubscriptionType"
@@ -235,6 +237,7 @@
                     >
                       <GroupBadge
                         class="max-w-full"
+                        :user-display-group-id="g.id"
                         :name="g.name"
                         :platform="g.platform as GroupPlatform"
                         :subscription-type="(g.subscription_type || 'standard') as SubscriptionType"
@@ -270,6 +273,7 @@
                     >
                       <GroupBadge
                         class="max-w-full"
+                        :user-display-group-id="g.id"
                         :name="g.name"
                         :platform="g.platform as GroupPlatform"
                         :subscription-type="(g.subscription_type || 'standard') as SubscriptionType"

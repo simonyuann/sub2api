@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -179,6 +180,26 @@ type trackingConcurrencyCache struct {
 func (c *trackingConcurrencyCache) CleanupStaleProcessSlots(_ context.Context, prefix string) error {
 	c.cleanupPrefix = prefix
 	return c.cleanupErr
+}
+
+func TestProvideConcurrencyServiceStartupCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cfg         *config.Config
+		wantCleanup bool
+	}{
+		{"nil config", nil, true},
+		{"single node", &config.Config{}, true},
+		{"explicit standalone", &config.Config{Cluster: config.ClusterConfig{Role: config.ClusterRoleStandalone}}, true},
+		{"primary", &config.Config{Cluster: config.ClusterConfig{Role: config.ClusterRolePrimary}}, false},
+		{"replica", &config.Config{Cluster: config.ClusterConfig{Role: config.ClusterRoleReplica}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := &trackingConcurrencyCache{}
+			ProvideConcurrencyService(cache, nil, tc.cfg)
+			require.Equal(t, tc.wantCleanup, cache.cleanupPrefix != "")
+		})
+	}
 }
 
 func TestCleanupStaleProcessSlots_NilCache(t *testing.T) {

@@ -2,11 +2,17 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/billingcurrency"
+	"log/slog"
 	"math"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/paymentproviderinstance"
@@ -208,6 +214,10 @@ type PaymentConfigService struct {
 	entClient     *dbent.Client
 	settingRepo   SettingRepository
 	encryptionKey []byte
+	fxMu          sync.Mutex
+	fxRate        float64
+	fxDate        string
+	fxFetchedAt   time.Time
 }
 
 // NewPaymentConfigService creates a new PaymentConfigService.
@@ -244,9 +254,63 @@ func (s *PaymentConfigService) GetPaymentConfig(ctx context.Context) (*PaymentCo
 		return nil, fmt.Errorf("get payment config settings: %w", err)
 	}
 	cfg := s.parsePaymentConfig(vals)
+	// In native CNY mode recharge and subscription amounts are already RMB.
+	if billingcurrency.Enabled() {
+		cfg.BalanceRechargeMultiplier = 1
+		cfg.SubscriptionUSDToCNYRate = 0
+		cfg.RechargeBonusTiers = nil
+		cfg.RechargeFeeRate = 0
+	} else if cfg.SubscriptionUSDToCNYRate > 0 {
+		rate := s.latestUSDToCNY(ctx, cfg.SubscriptionUSDToCNYRate)
+		if rate > 0 {
+			cfg.SubscriptionUSDToCNYRate = rate
+			cfg.BalanceRechargeMultiplier = 1 / rate
+		}
+	}
 	// Load Stripe publishable key from the first enabled Stripe provider instance
 	cfg.StripePublishableKey = s.getStripePublishableKey(ctx)
 	return cfg, nil
+}
+
+type usdCnyRateResponse struct {
+	Date  string  `json:"date"`
+	Base  string  `json:"base"`
+	Quote string  `json:"quote"`
+	Rate  float64 `json:"rate"`
+}
+
+func (s *PaymentConfigService) latestUSDToCNY(ctx context.Context, fallback float64) float64 {
+	s.fxMu.Lock()
+	defer s.fxMu.Unlock()
+	if s.fxRate > 0 && time.Since(s.fxFetchedAt) < time.Hour {
+		return s.fxRate
+	}
+	s.fxFetchedAt = time.Now()
+	rate := fallback
+	requestCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, "https://api.frankfurter.dev/v2/rate/usd/cny", nil)
+	if err == nil {
+		resp, requestErr := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+		if requestErr == nil {
+			defer resp.Body.Close()
+			var body usdCnyRateResponse
+			if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&body) == nil && body.Base == "USD" && body.Quote == "CNY" && body.Rate > 0 && !math.IsNaN(body.Rate) && !math.IsInf(body.Rate, 0) {
+				rate = body.Rate
+				s.fxDate = body.Date
+			} else {
+				slog.Warn("invalid USD/CNY reference rate response", "status", resp.StatusCode)
+			}
+		} else {
+			slog.Warn("failed to refresh USD/CNY reference rate", "error", requestErr)
+		}
+	} else {
+		slog.Warn("failed to create USD/CNY rate request", "error", err)
+	}
+	if rate > 0 {
+		s.fxRate = rate
+	}
+	return rate
 }
 
 func (s *PaymentConfigService) parsePaymentConfig(vals map[string]string) *PaymentConfig {

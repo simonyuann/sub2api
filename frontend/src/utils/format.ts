@@ -3,6 +3,7 @@
  * 参考 CRS 项目的 format.js 实现
  */
 
+import { ref } from 'vue'
 import { i18n, getLocale } from '@/i18n'
 
 /**
@@ -58,20 +59,57 @@ export function formatNumber(num: number | null | undefined): string {
  * @param currency 货币代码，默认 USD
  * @returns 格式化后的字符串，如 "$1.25"
  */
-export function formatCurrency(amount: number | null | undefined, currency: string = 'USD'): string {
-  if (amount === null || amount === undefined) return '$0.00'
+// The backend owns FX. Ledger amounts are CNY; only USD catalog prices convert.
+export const usdCnyRate = ref(0)
+export const usdCnyRateDate = ref('')
+export const usdCnyRateCheckedAt = ref('')
+let fxRefreshInFlight: Promise<void> | null = null
+let fetchedAt = 0
+export function refreshUsdCnyRate(force = false): Promise<void> {
+  if (fxRefreshInFlight) return fxRefreshInFlight
+  if (!force && fetchedAt && Date.now() - fetchedAt < 5 * 60 * 1000) return Promise.resolve()
+  fxRefreshInFlight = fetch('/api/v1/billing/currency', { cache: 'no-store' })
+    .then(async response => {
+      if (!response.ok) throw new Error(`FX request failed: ${response.status}`)
+      const body = await response.json()
+      const data = body.data as { currency: string; usd_cny_rate: number; rate_date: string; checked_at: string }
+      if (data.currency !== 'CNY' || !Number.isFinite(data.usd_cny_rate) || data.usd_cny_rate <= 0) throw new Error('Invalid billing currency')
+      usdCnyRate.value = data.usd_cny_rate
+      usdCnyRateDate.value = data.rate_date
+      usdCnyRateCheckedAt.value = data.checked_at
+      fetchedAt = Date.now()
+    })
+    .finally(() => { fxRefreshInFlight = null })
+  return fxRefreshInFlight
+}
 
-  const locale = getLocale()
+export function ledgerAmount(amount: number | string | null | undefined): number {
+  const numeric = typeof amount === 'string' ? Number(amount.replace(/[ ,\s$¥]/g, '')) : Number(amount)
+  return Number.isFinite(numeric) ? numeric : 0
+}
 
-  // For very small amounts, show more decimals
-  const fractionDigits = amount > 0 && amount < 0.01 ? 6 : 2
-
-  return new Intl.NumberFormat(locale, {
-    style: 'currency',
-    currency: currency,
-    minimumFractionDigits: fractionDigits,
-    maximumFractionDigits: fractionDigits
-  }).format(amount)
+/**
+ * 展示用金额：大于等于 0.1 的金额保留 1 位小数；
+ * 小于 0.1 的小额保留 4 位，避免显示成 ¥0.0 而失去意义。
+ * 与 ledgerAmount 的区别是返回已格式化字符串，专供模板展示（不参与计算）。
+ */
+export function formatAmount(amount: number | string | null | undefined, fractionDigits = 1): string {
+  const value = ledgerAmount(amount)
+  if (value !== 0 && Math.abs(value) < 0.1) {
+    return value.toFixed(4)
+  }
+  return value.toFixed(fractionDigits)
+}
+export function ledgerInputAmount(amount: number | null | undefined): number { return amount ?? 0 }
+export function convertUsdToCny(amount: number | string | null | undefined): number { return ledgerAmount(amount) * usdCnyRate.value }
+export function convertCnyToUsd(amount: number | null | undefined): number {
+  if (usdCnyRate.value <= 0) throw new Error('汇率尚未加载，请刷新页面')
+  return (amount ?? 0) / usdCnyRate.value
+}
+export function formatCurrency(amount: number | null | undefined, currency = 'CNY'): string {
+  const value = amount ?? 0
+  const fractionDigits = value > 0 && value < 0.01 ? 6 : 2
+  return new Intl.NumberFormat(getLocale(), { style: 'currency', currency, minimumFractionDigits: fractionDigits, maximumFractionDigits: fractionDigits }).format(value)
 }
 
 /**
@@ -349,8 +387,8 @@ export function formatNumberLocaleString(num: number): string {
  * @param fractionDigits 小数位数，默认 4
  * @returns 格式化后的字符串，如 "1.2345"
  */
-export function formatCostFixed(amount: number, fractionDigits: number = 4): string {
-  return amount.toFixed(fractionDigits)
+export function formatCostFixed(amount: number | string | null | undefined, fractionDigits: number = 4): string {
+  return ledgerAmount(amount).toFixed(fractionDigits)
 }
 
 /**

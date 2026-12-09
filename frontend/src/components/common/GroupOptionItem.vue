@@ -27,7 +27,10 @@
       <div class="flex shrink-0 flex-col items-end gap-1">
         <!-- Rate pill (platform color) -->
         <span v-if="rateMultiplier !== undefined" :class="['inline-flex items-center whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold', ratePillClass]">
-          <template v-if="hasCustomRate">
+          <span v-if="referenceRate !== undefined"
+            :title="t('common.groupBillingRateHint', { rate: userRateMultiplier ?? rateMultiplier })"
+          >{{ t('common.groupReferenceRate', { rate: referenceRate }) }}</span>
+          <template v-else-if="hasCustomRate">
             <span class="mr-1 line-through opacity-50">{{ rateMultiplier }}x</span>
             <span class="font-bold">{{ userRateMultiplier }}x</span>
           </template>
@@ -68,7 +71,10 @@ import { formatPeakRateWindow, serverTimezoneLabel } from '@/utils/peak-rate'
 
 const { t } = useI18n()
 
+import { groupReferenceRate } from '@/utils/group-display-rate'
+
 interface Props {
+  userDisplayGroupId?: number
   name: string
   platform: GroupPlatform
   subscriptionType?: SubscriptionType
@@ -92,6 +98,8 @@ const props = withDefaults(defineProps<Props>(), {
 })
 
 // Whether user has a custom rate different from default
+const referenceRate = computed(() => groupReferenceRate(props.userDisplayGroupId))
+
 const hasCustomRate = computed(() => {
   return (
     props.userRateMultiplier !== null &&

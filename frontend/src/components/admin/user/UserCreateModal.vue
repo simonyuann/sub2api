@@ -34,7 +34,7 @@
       </div>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
-          <label class="input-label">{{ t('admin.users.columns.balance') }}</label>
+          <label class="input-label">{{ t('admin.users.columns.balance') }} (CNY)</label>
           <input v-model="form.balance" type="number" step="any" class="input" />
         </div>
         <div>
@@ -70,6 +70,7 @@
 </template>
 
 <script setup lang="ts">
+import { ledgerInputAmount } from '@/utils/format'
 import { reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'; import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
@@ -95,7 +96,7 @@ const submit = async () => {
     const balance = String(rawBalance).trim()
     const payload: typeof rest & { balance?: number } = { ...rest }
     if (balance !== '') {
-      payload.balance = Number(balance)
+      payload.balance = ledgerInputAmount(Number(balance))
     }
     // 创建管理员属敏感操作：后端返回 STEP_UP_REQUIRED 时弹 TOTP 验证并重试
     await stepUp.run(() => adminAPI.users.create(payload))

@@ -233,12 +233,21 @@ function getSLAThresholdLevel(slaPercent: number | null): ThresholdLevel {
   return 'normal'
 }
 
-function getTTFTThresholdLevel(ttftMs: number | null): ThresholdLevel {
+const useOpenAITTFTTargets = computed(() => {
+  const selectedPlatform = props.platform || groups.value.find((group) => group.id === props.groupId)?.platform
+  return !selectedPlatform || selectedPlatform === 'openai'
+})
+
+function getTTFTThresholdLevel(ttftMs: number | null, metric: 'p99' | 'avg' | 'detail' = 'p99'): ThresholdLevel {
   if (ttftMs == null) return 'normal'
-  const threshold = props.thresholds?.ttft_p99_ms_max
+  if (useOpenAITTFTTargets.value && metric === 'detail') return 'normal'
+  const threshold = useOpenAITTFTTargets.value
+    ? (metric === 'avg' ? 12000 : 30000)
+    : props.thresholds?.ttft_p99_ms_max
   if (threshold == null) return 'normal'
+  const warning = useOpenAITTFTTargets.value && metric === 'avg' ? 8000 : threshold * 0.8
   if (ttftMs >= threshold) return 'critical'
-  if (ttftMs >= threshold * 0.8) return 'warning'
+  if (ttftMs >= warning) return 'warning'
   return 'normal'
 }
 
@@ -542,10 +551,11 @@ const diagnosisReport = computed<DiagnosisItem[]>(() => {
     }
   }
 
-  const ttftP99 = ov.ttft?.p99_ms ?? 0
-  if (ttftP99 > 500) {
+  const ttftP99 = ov.ttft?.p99_ms
+  const ttftLevel = getTTFTThresholdLevel(ttftP99 ?? null)
+  if (ttftP99 != null && ttftLevel !== 'normal') {
     report.push({
-      type: 'warning',
+      type: ttftLevel,
       message: t('admin.ops.diagnosis.ttftHigh', { ttft: ttftP99.toFixed(0) }),
       impact: t('admin.ops.diagnosis.ttftHighImpact'),
       action: t('admin.ops.diagnosis.ttftHighAction')
@@ -1351,27 +1361,27 @@ function handleToolbarRefresh() {
           <div class="mt-3 grid grid-cols-1 gap-x-3 gap-y-1 text-xs 2xl:grid-cols-2">
             <div class="flex items-baseline gap-1 whitespace-nowrap">
               <span class="text-gray-500">P95:</span>
-              <span class="font-bold" :class="getThresholdColorClass(getTTFTThresholdLevel(ttftP95Ms))">{{ ttftP95Ms ?? '-' }}</span>
+              <span class="font-bold" :class="getThresholdColorClass(getTTFTThresholdLevel(ttftP95Ms, 'detail'))">{{ ttftP95Ms ?? '-' }}</span>
               <span class="text-gray-400">ms</span>
             </div>
             <div class="flex items-baseline gap-1 whitespace-nowrap">
               <span class="text-gray-500">P90:</span>
-              <span class="font-bold" :class="getThresholdColorClass(getTTFTThresholdLevel(ttftP90Ms))">{{ ttftP90Ms ?? '-' }}</span>
+              <span class="font-bold" :class="getThresholdColorClass(getTTFTThresholdLevel(ttftP90Ms, 'detail'))">{{ ttftP90Ms ?? '-' }}</span>
               <span class="text-gray-400">ms</span>
             </div>
             <div class="flex items-baseline gap-1 whitespace-nowrap">
               <span class="text-gray-500">P50:</span>
-              <span class="font-bold" :class="getThresholdColorClass(getTTFTThresholdLevel(ttftP50Ms))">{{ ttftP50Ms ?? '-' }}</span>
+              <span class="font-bold" :class="getThresholdColorClass(getTTFTThresholdLevel(ttftP50Ms, 'detail'))">{{ ttftP50Ms ?? '-' }}</span>
               <span class="text-gray-400">ms</span>
             </div>
             <div class="flex items-baseline gap-1 whitespace-nowrap">
               <span class="text-gray-500">Avg:</span>
-              <span class="font-bold" :class="getThresholdColorClass(getTTFTThresholdLevel(ttftAvgMs))">{{ ttftAvgMs ?? '-' }}</span>
+              <span class="font-bold" :class="getThresholdColorClass(getTTFTThresholdLevel(ttftAvgMs, 'avg'))">{{ ttftAvgMs ?? '-' }}</span>
               <span class="text-gray-400">ms</span>
             </div>
             <div class="flex items-baseline gap-1 whitespace-nowrap">
               <span class="text-gray-500">Max:</span>
-              <span class="font-bold" :class="getThresholdColorClass(getTTFTThresholdLevel(ttftMaxMs))">{{ ttftMaxMs ?? '-' }}</span>
+              <span class="font-bold" :class="getThresholdColorClass(getTTFTThresholdLevel(ttftMaxMs, 'detail'))">{{ ttftMaxMs ?? '-' }}</span>
               <span class="text-gray-400">ms</span>
             </div>
           </div>

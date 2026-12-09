@@ -3,17 +3,36 @@
     <form v-if="user" id="balance-form" @submit.prevent="handleBalanceSubmit" class="space-y-5">
       <div class="flex items-center gap-3 rounded-xl bg-gray-50 p-4 dark:bg-dark-700">
         <div class="flex h-10 w-10 items-center justify-center rounded-full bg-primary-100"><span class="text-lg font-medium text-primary-700">{{ user.email.charAt(0).toUpperCase() }}</span></div>
-        <div class="flex-1"><p class="font-medium text-gray-900 dark:text-gray-100">{{ user.email }}</p><p class="text-sm text-gray-500 dark:text-gray-400">{{ t('admin.users.currentBalance') }}: ${{ formatBalance(user.balance) }}</p></div>
+        <div class="flex-1"><p class="font-medium text-gray-900 dark:text-gray-100">{{ user.email }}</p><p class="text-sm text-gray-500 dark:text-gray-400">{{ t('admin.users.currentBalance') }}: ¥{{ formatAmount(formatBalance(user.balance)) }}</p></div>
       </div>
       <div>
         <label class="input-label">{{ operation === 'add' ? t('admin.users.depositAmount') : t('admin.users.withdrawAmount') }}</label>
         <div class="relative flex gap-2">
-          <div class="relative flex-1"><div class="absolute left-3 top-1/2 -translate-y-1/2 font-medium text-gray-500">$</div><input v-model.number="form.amount" type="number" step="any" min="0" required class="input pl-8" /></div>
+          <div class="relative flex-1"><div class="absolute left-3 top-1/2 -translate-y-1/2 font-medium text-gray-500">¥</div><input v-model.number="form.amount" type="number" :step="form.offlineTransfer ? '0.01' : 'any'" min="0" required class="input pl-8" /></div>
           <button v-if="operation === 'subtract'" type="button" @click="fillAllBalance" class="btn btn-secondary whitespace-nowrap">{{ t('admin.users.withdrawAll') }}</button>
         </div>
       </div>
+      <label v-if="operation === 'add'" class="flex items-center gap-2 text-sm font-medium">
+        <input v-model="form.offlineTransfer" type="checkbox" class="rounded" />
+        {{ t('admin.users.offlineTransfer') }}
+      </label>
+      <div v-if="operation === 'add' && form.offlineTransfer" class="space-y-3">
+        <label class="block">
+          <span class="input-label">{{ t('admin.users.offlineReceivedAmount') }}</span>
+          <input v-model.number="form.receivedAmount" type="number" min="0.01" step="0.01" required class="input" />
+        </label>
+        <label class="block">
+          <span class="input-label">{{ t('admin.users.offlineTransferReference') }}</span>
+          <input v-model.trim="form.transferReference" type="text" maxlength="128" required class="input" />
+        </label>
+        <label class="block">
+          <span class="input-label">{{ t('admin.users.offlineReceivedAt') }}</span>
+          <input v-model="form.receivedAt" type="datetime-local" class="input" />
+          <span class="mt-1 block text-xs text-gray-500">{{ t('admin.users.offlineReceivedAtHint') }}</span>
+        </label>
+      </div>
       <div><label class="input-label">{{ t('admin.users.notes') }}</label><textarea v-model="form.notes" rows="3" class="input"></textarea></div>
-      <div v-if="form.amount > 0" class="rounded-xl border border-blue-200 bg-blue-50 p-4 dark:border-blue-800 dark:bg-blue-950"><div class="flex items-center justify-between text-sm"><span class="text-gray-700 dark:text-gray-300">{{ t('admin.users.newBalance') }}:</span><span class="font-bold text-gray-900 dark:text-gray-100">${{ formatBalance(calculateNewBalance()) }}</span></div></div>
+      <div v-if="form.amount > 0" class="rounded-xl border border-blue-200 bg-blue-50 p-4 dark:border-blue-800 dark:bg-blue-950"><div class="flex items-center justify-between text-sm"><span class="text-gray-700 dark:text-gray-300">{{ t('admin.users.newBalance') }}:</span><span class="font-bold text-gray-900 dark:text-gray-100">¥{{ formatAmount(formatBalance(calculateNewBalance())) }}</span></div></div>
     </form>
     <template #footer>
       <div class="flex justify-end gap-3">
@@ -25,10 +44,12 @@
 </template>
 
 <script setup lang="ts">
+import { formatAmount, ledgerAmount, ledgerInputAmount } from '@/utils/format'
 import { reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
+import { adminPaymentAPI } from '@/api/admin/payment'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import type { AdminUser } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -36,8 +57,22 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 const props = defineProps<{ show: boolean, user: AdminUser | null, operation: 'add' | 'subtract' }>()
 const emit = defineEmits(['close', 'success']); const { t } = useI18n(); const appStore = useAppStore()
 
-const submitting = ref(false); const form = reactive({ amount: 0, notes: '' })
-watch(() => props.show, (v) => { if(v) { form.amount = 0; form.notes = '' } })
+const submitting = ref(false)
+const initialForm = () => ({
+  amount: 0,
+  notes: '',
+  offlineTransfer: false,
+  receivedAmount: 0,
+  transferReference: '',
+  receivedAt: ''
+})
+const form = reactive(initialForm())
+watch(() => [props.show, props.user?.id, props.operation], () => {
+  if (props.show) Object.assign(form, initialForm())
+})
+watch(() => form.offlineTransfer, (enabled) => {
+  if (enabled && !form.receivedAmount) form.receivedAmount = form.amount
+})
 
 // 格式化余额：显示完整精度，去除尾部多余的0
 const formatBalance = (value: number) => {
@@ -54,30 +89,42 @@ const formatBalance = (value: number) => {
 // 填入全部余额
 const fillAllBalance = () => {
   if (props.user) {
-    form.amount = props.user.balance
+    form.amount = ledgerAmount(props.user.balance)
   }
 }
 
 const calculateNewBalance = () => {
   if (!props.user) return 0
-  const result = props.operation === 'add' ? props.user.balance + form.amount : props.user.balance - form.amount
+  const amountUsd = ledgerInputAmount(form.amount)
+  const result = props.operation === 'add' ? props.user.balance + amountUsd : props.user.balance - amountUsd
   // 避免浮点数精度问题导致的 -0.00 显示
   return Math.abs(result) < 1e-10 ? 0 : result
 }
 const handleBalanceSubmit = async () => {
-  if (!props.user) return
+  if (!props.user || submitting.value) return
   if (!form.amount || form.amount <= 0) {
     appStore.showError(t('admin.users.amountRequired'))
     return
   }
   // 退款时验证金额不超过实际余额
-  if (props.operation === 'subtract' && form.amount > props.user.balance) {
+  if (props.operation === 'subtract' && ledgerInputAmount(form.amount) > props.user.balance) {
     appStore.showError(t('admin.users.insufficientBalance'))
     return
   }
   submitting.value = true
   try {
-    await adminAPI.users.updateBalance(props.user.id, form.amount, props.operation, form.notes)
+    if (props.operation === 'add' && form.offlineTransfer) {
+      await adminPaymentAPI.recordOfflineTransfer({
+        user_id: props.user.id,
+        credited_amount: ledgerInputAmount(form.amount),
+        received_amount: form.receivedAmount,
+        transfer_reference: form.transferReference,
+        received_at: form.receivedAt ? new Date(form.receivedAt).toISOString() : undefined,
+        notes: form.notes
+      })
+    } else {
+      await adminAPI.users.updateBalance(props.user.id, ledgerInputAmount(form.amount), props.operation, form.notes)
+    }
     appStore.showSuccess(t('common.success')); emit('success'); emit('close')
   } catch (e: any) {
     console.error('Failed to update balance:', e)

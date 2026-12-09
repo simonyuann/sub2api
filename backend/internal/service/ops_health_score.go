@@ -48,18 +48,15 @@ func computeBusinessHealth(overview *OpsDashboardOverview) float64 {
 		}
 	}
 
-	// TTFT score: 1s → 100, 3s → 0 (linear)
-	// Time to first token is critical for user experience
+	// The default overview includes this gateway's OpenAI reasoning traffic.
+	fullScoreMs, zeroScoreMs := 1000.0, 3000.0
+	if overview.Platform == "" || overview.Platform == PlatformOpenAI {
+		fullScoreMs, zeroScoreMs = 20000, 45000
+	}
 	ttftScore := 100.0
 	if overview.TTFT.P99 != nil {
 		p99 := float64(*overview.TTFT.P99)
-		if p99 > 1000 {
-			if p99 <= 3000 {
-				ttftScore = (3000 - p99) / 2000 * 100
-			} else {
-				ttftScore = 0
-			}
-		}
+		ttftScore = clampFloat64((zeroScoreMs-p99)/(zeroScoreMs-fullScoreMs)*100, 0, 100)
 	}
 
 	// Weighted combination: 50% error rate + 50% TTFT
@@ -120,7 +117,7 @@ func computeInfraHealth(now time.Time, overview *OpsDashboardOverview) float64 {
 		totalJobs++
 		if hb.LastErrorAt != nil && (hb.LastSuccessAt == nil || hb.LastErrorAt.After(*hb.LastSuccessAt)) {
 			failedJobs++
-		} else if hb.LastSuccessAt != nil && now.Sub(*hb.LastSuccessAt) > 15*time.Minute {
+		} else if hb.LastSuccessAt != nil && now.Sub(*hb.LastSuccessAt) > opsJobHeartbeatMaxAge(hb.JobName) {
 			failedJobs++
 		}
 	}
@@ -130,6 +127,19 @@ func computeInfraHealth(now time.Time, overview *OpsDashboardOverview) float64 {
 
 	// Weighted combination
 	return storageScore*0.4 + computeScore*0.3 + jobScore*0.3
+}
+
+func opsJobHeartbeatMaxAge(jobName string) time.Duration {
+	switch jobName {
+	case opsAggHourlyJobName:
+		return opsAggHourlyInterval + 15*time.Minute
+	case opsAggDailyJobName:
+		return opsAggDailyInterval + 15*time.Minute
+	case opsCleanupJobName:
+		return 26 * time.Hour
+	default:
+		return 15 * time.Minute
+	}
 }
 
 func clampFloat64(v float64, min float64, max float64) float64 {

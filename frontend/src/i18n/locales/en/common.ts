@@ -3,6 +3,8 @@ export default {
     loading: 'Loading...',
     submitting: 'Submitting...',
     justNow: 'just now',
+    groupReferenceRate: '{rate}x',
+    groupBillingRateHint: 'Billing rate: {rate}×. See usage details for each charge.',
     peakRateTooltip: 'Peak rate: {window}',
     peakRateImageNote: '; image tokens billed as tokens are also affected, per-image billing is unaffected',
     save: 'Save',

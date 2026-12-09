@@ -1,7 +1,8 @@
 import { flushPromises, shallowMount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import PricingEntryCard from '../PricingEntryCard.vue'
 import type { PricingFormEntry } from '../types'
+import { usdCnyRate } from '@/utils/format'
 import channelsAPI from '@/api/admin/channels'
 
 vi.mock('@/api/admin/channels', () => ({
@@ -49,9 +50,12 @@ const emittedEntries = (wrapper: ReturnType<typeof shallowMount>) =>
   (wrapper.emitted('update') ?? []).map(e => e[0] as PricingFormEntry)
 
 describe('PricingEntryCard default price auto-fill', () => {
+  const initialRate = usdCnyRate.value
+  afterEach(() => { usdCnyRate.value = initialRate })
   beforeEach(() => {
+    usdCnyRate.value = 7
     vi.clearAllMocks()
-    getModelDefaultPricing.mockResolvedValue({ found: true, input_price: 3e-6, output_price: 15e-6 })
+    getModelDefaultPricing.mockResolvedValue({ found: true, input_price: 3e-6, output_price: 15e-6, cache_write_12h_price: 4e-6 })
   })
 
   it('auto-fills the default price when a model is added to an empty entry', async () => {
@@ -62,8 +66,9 @@ describe('PricingEntryCard default price auto-fill', () => {
     expect(getModelDefaultPricing).toHaveBeenCalledWith('claude-opus-4-8')
     expect(emittedEntries(wrapper).at(-1)).toMatchObject({
       models: ['claude-opus-4-8'],
-      input_price: 3,
-      output_price: 15,
+      input_price: 21,
+      output_price: 105,
+      cache_write_12h_price: 28,
     })
   })
 

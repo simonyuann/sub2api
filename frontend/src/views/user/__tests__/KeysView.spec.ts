@@ -721,7 +721,7 @@ describe('user KeysView column settings', () => {
       })
       await flushPromises()
       expect(wrapper.find('[data-test="usage-pending"]').exists()).toBe(false)
-      expect(wrapper.get('[data-test="usage"]').text()).toContain('$12.2500')
+      expect(wrapper.get('[data-test="usage"]').text()).toContain('¥12.3')
     })
 
     it('stops showing usage placeholders when the usage request fails', async () => {
@@ -731,7 +731,7 @@ describe('user KeysView column settings', () => {
 
       expect(wrapper.find('[data-test="usage-pending"]').exists()).toBe(false)
       const usage = () => wrapper.get('[data-test="usage"]').text()
-      expect(usage()).not.toContain('$')
+      expect(usage()).not.toContain('¥')
       expect(usage()).toContain('—')
 
       getDashboardApiKeysUsage.mockResolvedValueOnce({
@@ -739,12 +739,12 @@ describe('user KeysView column settings', () => {
       })
       await wrapper.get('button[title="Refresh"]').trigger('click')
       await flushPromises()
-      expect(usage()).toContain('$0.0000')
-      expect(usage()).toContain('$12.0000')
+      expect(usage()).toContain('¥0.0')
+      expect(usage()).toContain('¥12.0')
 
       await wrapper.get('button[title="Refresh"]').trigger('click')
       await flushPromises()
-      expect(usage()).not.toContain('$')
+      expect(usage()).not.toContain('¥')
       consoleError.mockRestore()
     })
   })

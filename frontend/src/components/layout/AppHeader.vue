@@ -56,6 +56,9 @@
         <!-- Subscription Progress (for users with active subscriptions; not mounted at all when the feature is off) -->
         <SubscriptionProgressMini v-if="user && subscriptionFeatureEnabled" />
 
+        <span v-if="usdCnyRate > 0" class="hidden text-xs text-gray-500 xl:inline" :title="`参考汇率日期：${usdCnyRateDate}`">
+          1 USD = ¥{{ usdCnyRate.toFixed(4) }}
+        </span>
         <!-- Balance Display -->
         <div
           v-if="user"
@@ -252,6 +255,7 @@
 </template>
 
 <script setup lang="ts">
+import { formatCurrency, usdCnyRate, usdCnyRateDate } from '@/utils/format'
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
@@ -374,8 +378,7 @@ function handleReplayGuide() {
 }
 
 function formatHeaderMoney(value: number) {
-  if (!Number.isFinite(value)) return '$0.00'
-  return `$${value.toFixed(2)}`
+  return formatCurrency(Number.isFinite(value) ? value : 0)
 }
 
 function handleClickOutside(event: MouseEvent) {

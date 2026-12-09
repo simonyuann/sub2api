@@ -469,7 +469,7 @@ export default {
         changeUser: 'Change user',
         availableQuota: 'Available quota',
         frozenHint: 'Rebates still in the freeze period are not included in the available quota',
-        amount: 'Withdrawal amount (USD)',
+        amount: 'Withdrawal amount (CNY)',
         amountHint: 'Enter the amount already paid to this user outside the site',
         fillAll: 'All',
         warning: 'Recording deducts this amount from the user\'s available affiliate quota and cannot be undone. Make sure the off-site payment is complete.',
@@ -700,6 +700,11 @@ export default {
       deposit: 'Deposit',
       withdraw: 'Withdraw',
       depositAmount: 'Deposit Amount',
+      offlineTransfer: 'Offline payment received',
+      offlineReceivedAmount: 'Amount received (CNY)',
+      offlineTransferReference: 'Transfer reference',
+      offlineReceivedAt: 'Received at',
+      offlineReceivedAtHint: 'Defaults to the current time',
       withdrawAmount: 'Withdraw Amount',
       withdrawAll: 'All',
       currentBalance: 'Current Balance',
@@ -813,8 +818,8 @@ export default {
         subtitle: 'Configure daily / weekly / monthly USD usage limits for each upstream platform for user {email}',
         columns: {
           platform: 'Platform',
-          daily: 'Daily (USD)',
-          weekly: 'Weekly (USD)',
+          daily: 'Daily (CNY)',
+          weekly: 'Weekly (CNY)',
           monthly: 'Monthly (USD, 30-day rolling)',
           usage: 'Current Usage',
         },
@@ -1067,9 +1072,9 @@ export default {
         typeNotEditable: 'Billing type cannot be changed after group creation.',
         standard: 'Standard (Balance)',
         subscription: 'Subscription (Quota)',
-        dailyLimit: 'Daily Limit (USD)',
-        weeklyLimit: 'Weekly Limit (USD)',
-        monthlyLimit: 'Monthly Limit (USD)',
+        dailyLimit: 'Daily Limit (CNY)',
+        weeklyLimit: 'Weekly Limit (CNY)',
+        monthlyLimit: 'Monthly Limit (CNY)',
         defaultValidityDays: 'Default Validity (Days)',
         validityHint: 'Number of days the subscription is valid when assigned to a user',
         noLimit: 'No limit'
@@ -1106,8 +1111,8 @@ export default {
       },
       explicitPricing: {
         title: 'Grok Search & Voice Pricing',
-        description: 'Optional per-group prices for web_search (per 1k calls) and Voice realtime / TTS / STT (USD). Leave empty if unused.',
-        searchPricePer1k: 'Search price per 1k calls (USD)',
+        description: 'Optional per-group prices for web_search (per 1k calls) and Voice realtime / TTS / STT (CNY). Leave empty if unused.',
+        searchPricePer1k: 'Search price per 1k calls (CNY)',
         pricePlaceholder: 'optional'
       },
       modelPricing: {
@@ -1119,15 +1124,15 @@ export default {
       },
       voicePricing: {
         title: 'Grok Voice Pricing',
-        description: 'Optional per-group prices for Voice realtime / TTS / STT (USD). Leave empty to leave unpriced.',
-        audioRealtimePerMin: 'Realtime price per minute (USD)',
-        audioTtsPerMillionChars: 'TTS price per million chars (USD)',
-        audioSttPerHour: 'STT price per hour (USD)',
+        description: 'Optional per-group prices for Voice realtime / TTS / STT (CNY). Leave empty to leave unpriced.',
+        audioRealtimePerMin: 'Realtime price per minute (CNY)',
+        audioTtsPerMillionChars: 'TTS price per million chars (CNY)',
+        audioSttPerHour: 'STT price per hour (CNY)',
         pricePlaceholder: 'optional'
       },
       webSearchPricing: {
         title: 'Codex Web Search Pricing',
-        pricePerCall: 'Price per search call (USD)',
+        pricePerCall: 'Price per search call (CNY)',
         pricePerCallHint:
           'Leave empty to use the default $0.01 per call (official pricing: $10 per 1,000 calls); 0 means free. The group rate multiplier is applied on top.',
         finalPricePreview: 'Per-call price after current multiplier: {price}'

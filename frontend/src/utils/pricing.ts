@@ -1,3 +1,5 @@
+import { convertUsdToCny, usdCnyRate } from '@/utils/format'
+
 /**
  * formatScaled formats a per-token (or per-request) USD price scaled by `scale`.
  *
@@ -9,9 +11,16 @@
  *
  * Uses toPrecision(10) then strips trailing zeros to avoid IEEE 754 display noise.
  * `minFractionDigits` pads the result back up to a minimum number of decimals.
+ * `currency` selects the display currency (default CNY); the model catalog is USD, so
+ * the available-channels page passes 'USD' to show the raw catalog price.
  */
-export function formatScaled(value: number | null, scale: number, minFractionDigits = 0): string {
-  if (value == null) return '-'
+export function formatScaled(
+  value: number | null,
+  scale: number,
+  minFractionDigits = 0,
+  currency: 'CNY' | 'USD' = 'CNY'
+): string {
+  if (value == null || (currency === 'CNY' && usdCnyRate.value <= 0)) return '-'
   let s = Number((value * scale).toPrecision(10)).toString()
   if (minFractionDigits > 0 && !s.includes('e')) {
     const dot = s.indexOf('.')
@@ -20,7 +29,9 @@ export function formatScaled(value: number | null, scale: number, minFractionDig
       s = (dot === -1 ? `${s}.` : s) + '0'.repeat(minFractionDigits - digits)
     }
   }
-  return `$${s}`
+  if (currency === 'USD') return `$${s}`
+  const cny = convertUsdToCny(Number(s))
+  return `¥${Number(cny.toPrecision(10))}`
 }
 
 import type { UserPricingInterval } from '@/api/channels'

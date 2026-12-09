@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/billingcurrency"
 	"html"
 	"log/slog"
 	"strconv"
@@ -419,7 +420,7 @@ func (s *BalanceNotifyService) sendQuotaAlertEmails(parent context.Context, admi
 	}
 
 	// Format the remaining-based threshold for display
-	thresholdDisplay := fmt.Sprintf("$%.2f", dim.threshold)
+	thresholdDisplay := fmt.Sprintf(ledgerMoneySymbol()+"%.2f", dim.threshold)
 	if dim.thresholdType == thresholdTypePercentage {
 		thresholdDisplay = fmt.Sprintf("%.0f%%", dim.threshold)
 	}
@@ -566,14 +567,27 @@ func (s *BalanceNotifyService) buildBalanceLowEmailBody(userName string, balance
 	if rechargeURL != "" {
 		rechargeBlock = fmt.Sprintf(`<a href="%s" class="recharge-btn">立即充值 / Top Up Now</a>`, html.EscapeString(rechargeURL))
 	}
-	return fmt.Sprintf(balanceLowEmailTemplate, siteName, userName, userName, balance, threshold, threshold, rechargeBlock)
+	return fmt.Sprintf(ledgerMoneyTemplate(balanceLowEmailTemplate), siteName, userName, userName, balance, threshold, threshold, rechargeBlock)
 }
 
 // buildQuotaAlertEmailBody builds HTML email for account quota alert.
 func (s *BalanceNotifyService) buildQuotaAlertEmailBody(accountID int64, accountName, platform, dimLabel string, used, limit, remaining float64, thresholdDisplay, siteName string) string {
-	limitStr := fmt.Sprintf("$%.2f", limit)
+	limitStr := fmt.Sprintf(ledgerMoneySymbol()+"%.2f", limit)
 	if limit <= 0 {
 		limitStr = "无限制 / Unlimited"
 	}
-	return fmt.Sprintf(quotaAlertEmailTemplate, siteName, accountID, accountName, platform, dimLabel, used, limitStr, remaining, thresholdDisplay)
+	return fmt.Sprintf(ledgerMoneyTemplate(quotaAlertEmailTemplate), siteName, accountID, accountName, platform, dimLabel, used, limitStr, remaining, thresholdDisplay)
+}
+
+func ledgerMoneySymbol() string {
+	if billingcurrency.Enabled() {
+		return "¥"
+	}
+	return "$"
+}
+func ledgerMoneyTemplate(t string) string {
+	if billingcurrency.Enabled() {
+		return strings.ReplaceAll(t, "$", "¥")
+	}
+	return t
 }

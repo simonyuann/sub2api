@@ -114,19 +114,19 @@
                   <span
                     class="text-green-600 dark:text-green-400"
                     :title="t('admin.dashboard.actual')"
-                    >${{ formatCost(stats.today_actual_cost) }}</span
+                    >¥{{ formatDashboardAmount(stats.today_actual_cost) }}</span
                   >
                   <span class="text-gray-400 dark:text-gray-500"> / </span>
                   <span
                     class="text-orange-500 dark:text-orange-400"
                     :title="t('admin.dashboard.accountCost')"
-                    >${{ formatCost(stats.today_account_cost) }}</span
+                    >¥{{ formatDashboardAmount(stats.today_account_cost) }}</span
                   >
                   <span class="text-gray-400 dark:text-gray-500"> / </span>
                   <span
                     class="text-gray-400 dark:text-gray-500"
                     :title="t('admin.dashboard.standard')"
-                    >${{ formatCost(stats.today_cost) }}</span
+                    >¥{{ formatDashboardAmount(stats.today_cost) }}</span
                   >
                 </p>
               </div>
@@ -150,19 +150,19 @@
                   <span
                     class="text-green-600 dark:text-green-400"
                     :title="t('admin.dashboard.actual')"
-                    >${{ formatCost(stats.total_actual_cost) }}</span
+                    >¥{{ formatDashboardAmount(stats.total_actual_cost) }}</span
                   >
                   <span class="text-gray-400 dark:text-gray-500"> / </span>
                   <span
                     class="text-orange-500 dark:text-orange-400"
                     :title="t('admin.dashboard.accountCost')"
-                    >${{ formatCost(stats.total_account_cost) }}</span
+                    >¥{{ formatDashboardAmount(stats.total_account_cost) }}</span
                   >
                   <span class="text-gray-400 dark:text-gray-500"> / </span>
                   <span
                     class="text-gray-400 dark:text-gray-500"
                     :title="t('admin.dashboard.standard')"
-                    >${{ formatCost(stats.total_cost) }}</span
+                    >¥{{ formatDashboardAmount(stats.total_cost) }}</span
                   >
                 </p>
               </div>
@@ -348,6 +348,7 @@
 </template>
 
 <script setup lang="ts">
+import { formatAmount } from '@/utils/format'
 import { ref, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
@@ -585,11 +586,11 @@ const formatUserTrendValue = (value: number): string =>
 const formatTokens = (value: number | undefined): string => {
   if (value === undefined || value === null) return '0'
   if (value >= 1_000_000_000) {
-    return `${(value / 1_000_000_000).toFixed(2)}B`
+    return `${(value / 1_000_000_000).toFixed(1)}B`
   } else if (value >= 1_000_000) {
-    return `${(value / 1_000_000).toFixed(2)}M`
+    return `${(value / 1_000_000).toFixed(1)}M`
   } else if (value >= 1_000) {
-    return `${(value / 1_000).toFixed(2)}K`
+    return `${(value / 1_000).toFixed(1)}K`
   }
   return value.toLocaleString()
 }
@@ -603,21 +604,25 @@ const formatNumber = (value: number | null | undefined): string => {
   return toFiniteNumber(value).toLocaleString()
 }
 
+const formatDashboardAmount = (value: number | null | undefined): string => {
+  const amount = toFiniteNumber(value)
+  if (Math.abs(amount) >= 1_000) {
+    return (Math.trunc(amount / 100) / 10).toFixed(1) + 'k'
+  }
+  return formatAmount(value, 2)
+}
+
 const formatCost = (value: number | null | undefined): string => {
   const safeValue = toFiniteNumber(value)
   if (safeValue >= 1000) {
-    return (safeValue / 1000).toFixed(2) + 'K'
-  } else if (safeValue >= 1) {
-    return safeValue.toFixed(2)
-  } else if (safeValue >= 0.01) {
-    return safeValue.toFixed(3)
+    return (safeValue / 1000).toFixed(1) + 'K'
   }
-  return safeValue.toFixed(4)
+  return safeValue.toFixed(1)
 }
 
 const formatDuration = (ms: number): string => {
   if (ms >= 1000) {
-    return `${(ms / 1000).toFixed(2)}s`
+    return `${(ms / 1000).toFixed(1)}s`
   }
   return `${Math.round(ms)}ms`
 }

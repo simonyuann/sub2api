@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/billingcurrency"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"log"
+	"log/slog"
 	"maps"
 	"math"
 	"strings"
@@ -208,6 +211,9 @@ type UsageTokens struct {
 
 // CostBreakdown 费用明细
 type CostBreakdown struct {
+	BillingCurrency           string
+	FXRate                    float64
+	currencyConverted         bool
 	InputCost                 float64 // 文本输入费用（不含图片输入，图片输入单独记入 ImageInputCost）
 	ImageInputCost            float64 // 图片输入 token 费用（如 gpt-image-2 图片编辑）
 	OutputCost                float64
@@ -1882,7 +1888,8 @@ type CostInput struct {
 
 // CalculateCostUnified 统一计费入口，支持三种计费模式。
 // 使用 ModelPricingResolver 解析定价，然后根据 BillingMode 分发计算。
-func (s *BillingService) CalculateCostUnified(input CostInput) (*CostBreakdown, error) {
+func (s *BillingService) CalculateCostUnified(input CostInput) (ledgerCost *CostBreakdown, ledgerErr error) {
+	defer func() { convertBillingCurrency(ledgerCost, input.PricingAt, input.Ctx, input.Model) }()
 	if input.Resolver == nil {
 		// 无 Resolver，回退到旧路径
 		applyLongContextBilling := true
@@ -2243,7 +2250,8 @@ func (s *BillingService) calculateCostInternalWithPolicy(
 	serviceTier string,
 	channelPricing *ChannelModelPricing,
 	longContextBillingEnabled bool,
-) (*CostBreakdown, error) {
+) (ledgerCost *CostBreakdown, ledgerErr error) {
+	defer func() { convertBillingCurrency(ledgerCost, time.Time{}, nil, "") }()
 	var pricing *ModelPricing
 	var err error
 	if channelPricing != nil {
@@ -2514,7 +2522,8 @@ const (
 // callCount: 搜索调用次数（每次请求为 1）
 // groupPrice: 分组配置的单次价格（nil 表示使用默认价 0.01；0 表示免费）
 // rateMultiplier: 分组费率倍数
-func (s *BillingService) CalculateWebSearchCost(callCount int, groupPrice *float64, rateMultiplier float64) *CostBreakdown {
+func (s *BillingService) CalculateWebSearchCost(callCount int, groupPrice *float64, rateMultiplier float64, pricingAt ...time.Time) (ledgerCost *CostBreakdown) {
+	defer func() { convertBillingCurrency(ledgerCost, billingPricingTime(pricingAt), nil, "") }()
 	if callCount <= 0 {
 		return &CostBreakdown{}
 	}
@@ -2537,7 +2546,8 @@ func (s *BillingService) CalculateWebSearchCost(callCount int, groupPrice *float
 
 // CalculateSearchCost bills search/tool invocations (e.g. web_search) per 1k calls.
 // groupPricePer1k: nil → defaultSearchPricePer1k; explicit 0 → free; >0 → that rate.
-func (s *BillingService) CalculateSearchCost(numCalls int, groupPricePer1k *float64, rateMultiplier float64) *CostBreakdown {
+func (s *BillingService) CalculateSearchCost(numCalls int, groupPricePer1k *float64, rateMultiplier float64, pricingAt ...time.Time) (ledgerCost *CostBreakdown) {
+	defer func() { convertBillingCurrency(ledgerCost, billingPricingTime(pricingAt), nil, "") }()
 	if numCalls <= 0 {
 		return &CostBreakdown{}
 	}
@@ -2571,7 +2581,8 @@ type audioPriceConfig struct {
 
 // CalculateAudioCost supports realtime (per min), tts (per M chars), stt (per hr).
 // Missing group prices use defaults; explicit 0 means free for that mode.
-func (s *BillingService) CalculateAudioCost(mode string, durationOrUnits float64, groupConfig *audioPriceConfig, rateMultiplier float64) *CostBreakdown {
+func (s *BillingService) CalculateAudioCost(mode string, durationOrUnits float64, groupConfig *audioPriceConfig, rateMultiplier float64, pricingAt ...time.Time) (ledgerCost *CostBreakdown) {
+	defer func() { convertBillingCurrency(ledgerCost, billingPricingTime(pricingAt), nil, "") }()
 	if durationOrUnits <= 0 {
 		return &CostBreakdown{}
 	}
@@ -2615,7 +2626,8 @@ func (s *BillingService) CalculateAudioCost(mode string, durationOrUnits float64
 // imageCount: 生成的图片数量
 // groupConfig: 分组配置的价格（可能为 nil，表示使用默认值）
 // rateMultiplier: 费率倍数
-func (s *BillingService) CalculateImageCost(model string, imageSize string, imageCount int, groupConfig *ImagePriceConfig, rateMultiplier float64) *CostBreakdown {
+func (s *BillingService) CalculateImageCost(model string, imageSize string, imageCount int, groupConfig *ImagePriceConfig, rateMultiplier float64, pricingAt ...time.Time) (ledgerCost *CostBreakdown) {
+	defer func() { convertBillingCurrency(ledgerCost, billingPricingTime(pricingAt), nil, "") }()
 	if imageCount <= 0 {
 		return &CostBreakdown{}
 	}
@@ -2647,7 +2659,8 @@ func (s *BillingService) CalculateImageCost(model string, imageSize string, imag
 // durationSeconds: 单个视频时长（秒），<=0 时按上游默认时长计
 // groupConfig: 分组配置的每秒价格（可能为 nil，表示使用默认值）
 // rateMultiplier: 费率倍数
-func (s *BillingService) CalculateVideoCost(model string, resolution string, videoCount int, durationSeconds int, groupConfig *VideoPriceConfig, rateMultiplier float64) *CostBreakdown {
+func (s *BillingService) CalculateVideoCost(model string, resolution string, videoCount int, durationSeconds int, groupConfig *VideoPriceConfig, rateMultiplier float64, pricingAt ...time.Time) (ledgerCost *CostBreakdown) {
+	defer func() { convertBillingCurrency(ledgerCost, billingPricingTime(pricingAt), nil, "") }()
 	if videoCount <= 0 {
 		return &CostBreakdown{}
 	}
@@ -2825,6 +2838,33 @@ func getDefaultGrokImagineVideoPrice(model string, resolution string) (float64, 
 	default:
 		return 0, false
 	}
+}
+
+// All monetary breakdown fields share the ledger currency. Model catalogs stay in USD.
+func convertBillingCurrency(cost *CostBreakdown, at time.Time, ctx context.Context, model string) {
+	if cost == nil || cost.currencyConverted || !billingcurrency.Enabled() {
+		return
+	}
+	snapshot := billingcurrency.At(at)
+	usdTotal, usdActual := cost.TotalCost, cost.ActualCost
+	applyCostBreakdownMultiplier(cost, snapshot.Rate)
+	cost.BillingCurrency = snapshot.Currency
+	cost.FXRate = snapshot.Rate
+	cost.currencyConverted = true
+	requestID := ""
+	if ctx != nil {
+		requestID, _ = ctx.Value(ctxkey.RequestID).(string)
+	}
+	slog.Info("billing_currency_conversion", "request_id", requestID, "model", model,
+		"pricing_at", at, "fx_rate", snapshot.Rate, "fx_date", snapshot.Date,
+		"usd_total", usdTotal, "usd_actual", usdActual, "cny_actual", cost.ActualCost)
+}
+
+func billingPricingTime(times []time.Time) time.Time {
+	if len(times) > 0 {
+		return times[0]
+	}
+	return time.Time{}
 }
 
 // openAIUltrafastMultiplier uses the request instant, including for delayed

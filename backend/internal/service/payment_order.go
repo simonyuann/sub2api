@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/billingcurrency"
 	"log/slog"
 	"math"
 	"net/url"
@@ -60,6 +61,9 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 		if err != nil {
 			return nil, err
 		}
+	}
+	if billingcurrency.Enabled() && methodCurrency != "CNY" {
+		return nil, infraerrors.BadRequest("CNY_PAYMENT_REQUIRED", "人民币余额仅支持人民币支付通道")
 	}
 	orderAmount := req.Amount
 	limitAmount := req.Amount
@@ -338,7 +342,12 @@ func (s *PaymentService) checkDailyLimit(ctx context.Context, tx *dbent.Tx, user
 		return nil
 	}
 	ts := psStartOfDayUTC(time.Now())
-	orders, err := tx.PaymentOrder.Query().Where(paymentorder.UserIDEQ(userID), paymentorder.StatusIn(OrderStatusPaid, OrderStatusRecharging, OrderStatusCompleted), paymentorder.PaidAtGTE(ts)).All(ctx)
+	orders, err := tx.PaymentOrder.Query().Where(
+		paymentorder.UserIDEQ(userID),
+		paymentorder.StatusIn(OrderStatusPaid, OrderStatusRecharging, OrderStatusCompleted),
+		paymentorder.PaidAtGTE(ts),
+		paymentorder.PaymentTypeNEQ(OfflineTransferPaymentType),
+	).All(ctx)
 	if err != nil {
 		return fmt.Errorf("query daily usage: %w", err)
 	}
@@ -894,6 +903,7 @@ func (s *PaymentService) AdminListOrders(ctx context.Context, userID int64, p Or
 	if p.Keyword != "" {
 		q = q.Where(paymentorder.Or(
 			paymentorder.OutTradeNoContainsFold(p.Keyword),
+			paymentorder.OutTradeNoEQ(offlineTransferOrderNumber(p.Keyword)),
 			paymentorder.UserEmailContainsFold(p.Keyword),
 			paymentorder.UserNameContainsFold(p.Keyword),
 		))

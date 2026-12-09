@@ -3,6 +3,7 @@ package routes
 import (
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -207,6 +208,13 @@ func RegisterGatewayRoutes(
 	gateway.Use(endpointNorm)
 	gateway.Use(gin.HandlerFunc(apiKeyAuth))
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
+	if os.Getenv("AIHUB_RESPONSES_UPLOAD_V1") == "1" {
+		uploads := middleware.NewResponsesUpload(cfg.Gateway.MaxBodySize)
+		gateway.POST("/sub2api/upload", uploads.Plan)
+		gateway.PUT("/sub2api/upload/:ticket/:index", uploads.Put)
+		gateway.Use(uploads.Expand)
+	}
+
 	gateway.Use(groupModelAllowlist)
 	gateway.Use(rejectConflictingFields)
 	gateway.Use(compositeTarget)
