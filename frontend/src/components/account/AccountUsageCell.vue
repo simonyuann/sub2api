@@ -224,8 +224,8 @@
     <template v-else-if="account.platform === 'antigravity' && account.type === 'oauth'">
       <div v-if="todayStats" class="mb-1 text-[10px] text-gray-500 dark:text-gray-400">
         {{ formatKeyRequests }} req · {{ formatKeyTokens }} ·
-        <span :title="t('usage.accountBilled')">A ${{ formatKeyCost }}</span>
-        <span v-if="todayStats.user_cost != null" :title="t('usage.userBilled')"> · U ${{ formatKeyUserCost }}</span>
+        <span :title="t('usage.accountBilled')">A ¥{{ formatKeyCost }}</span>
+        <span v-if="todayStats.user_cost != null" :title="t('usage.userBilled')"> · U ¥{{ formatKeyUserCost }}</span>
       </div>
       <!-- 账户类型徽章 -->
       <div v-if="antigravityTierLabel" class="mb-1 flex items-center gap-1">
@@ -486,7 +486,7 @@
               class="rounded bg-emerald-50 px-1 py-0.5 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
               :title="t('admin.accounts.usageWindow.grokPrepaid')"
             >
-              {{ t('admin.accounts.usageWindow.grokPrepaid') }} ¥{{ formatAmount(grokPrepaidMoneyLine.prepaid) }}
+              {{ t('admin.accounts.usageWindow.grokPrepaid') }} ${{ grokPrepaidMoneyLine.prepaid }}
             </span>
             <span
               v-if="grokPrepaidMoneyLine.showUsedLimit"
@@ -613,14 +613,14 @@
               {{ formatKeyTokens }}
             </span>
             <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800" :title="t('usage.accountBilled')">
-              A ¥{{ formatAmount(formatKeyCost) }}
+              A ¥{{ formatKeyCost }}
             </span>
             <span
               v-if="todayStats.user_cost != null"
               class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800"
               :title="t('usage.userBilled')"
             >
-              U ¥{{ formatAmount(formatKeyUserCost) }}
+              U ¥{{ formatKeyUserCost }}
             </span>
           </div>
         </div>
@@ -727,14 +727,14 @@
             {{ formatKeyTokens }}
           </span>
           <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800" :title="t('usage.accountBilled')">
-            A ¥{{ formatAmount(formatKeyCost) }}
+            A ¥{{ formatKeyCost }}
           </span>
           <span
             v-if="todayStats.user_cost != null"
             class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800"
             :title="t('usage.userBilled')"
           >
-            U ¥{{ formatAmount(formatKeyUserCost) }}
+            U ¥{{ formatKeyUserCost }}
           </span>
         </div>
       </div>
@@ -1794,13 +1794,11 @@ const formatKeyTokens = computed(() => {
 })
 
 const formatKeyCost = computed(() => {
-  if (!props.todayStats) return '0.00'
-  return props.todayStats.cost.toFixed(2)
+  return formatAmount(props.todayStats?.cost)
 })
 
 const formatKeyUserCost = computed(() => {
-  if (!props.todayStats || props.todayStats.user_cost == null) return '0.00'
-  return props.todayStats.user_cost.toFixed(2)
+  return formatAmount(props.todayStats?.user_cost)
 })
 
 onMounted(() => {

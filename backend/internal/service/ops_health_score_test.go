@@ -303,8 +303,9 @@ func TestComputeBusinessHealth(t *testing.T) {
 			wantMax: 78,
 		},
 		{
-			name: "TTFT boundary 2s",
+			name: "Anthropic TTFT boundary 2s",
 			overview: &OpsDashboardOverview{
+				Platform:          PlatformAnthropic,
 				SLA:               0.99,
 				ErrorRate:         0,
 				UpstreamErrorRate: 0,
@@ -312,6 +313,16 @@ func TestComputeBusinessHealth(t *testing.T) {
 			},
 			wantMin: 75,
 			wantMax: 75,
+		},
+		{
+			name:     "OpenAI TTFT P99 halfway from 20 to 45 seconds",
+			overview: &OpsDashboardOverview{Platform: PlatformOpenAI, TTFT: OpsPercentiles{P99: intPtr(32500)}},
+			wantMin:  75, wantMax: 75,
+		},
+		{
+			name:     "default view uses reasoning traffic thresholds",
+			overview: &OpsDashboardOverview{TTFT: OpsPercentiles{P99: intPtr(20000)}},
+			wantMin:  100, wantMax: 100,
 		},
 		{
 			name: "upstream error dominates",
