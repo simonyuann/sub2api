@@ -1048,6 +1048,34 @@ func TestCodexImageGenerationBridge_PreservesClientImageFunctionTools(t *testing
 	}
 }
 
+func TestCodexBridgeRecognizesDesktopImageTools(t *testing.T) {
+	native := map[string]any{"type": "namespace", "name": "image_gen", "tools": []any{map[string]any{"type": "function", "name": "imagegen"}}}
+	codeMode := map[string]any{"type": "custom", "name": "exec", "description": "declare const tools: { image_gen__imagegen(args: { prompt: string }): Promise<unknown>; };"}
+	for _, tt := range []struct {
+		name   string
+		tool   map[string]any
+		client bool
+	}{
+		{"namespace", native, true},
+		{"code mode", codeMode, true},
+		{"function alias", map[string]any{"type": "function", "name": "image_gen__imagegen"}, true},
+		{"unrelated exec", map[string]any{"type": "custom", "name": "exec", "description": "discuss image_gen__imagegen"}, false},
+		{"unrelated namespace", map[string]any{"type": "namespace", "name": "media", "tools": native["tools"]}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, body := range []map[string]any{
+				{"tools": []any{tt.tool}},
+				{"input": []any{map[string]any{"type": "additional_tools", "tools": []any{tt.tool}}}},
+			} {
+				require.Equal(t, tt.client, hasCodexImageGenerationFunctionTool(body))
+				require.Equal(t, !tt.client, ensureOpenAIResponsesImageGenerationTool(body))
+				require.Equal(t, !tt.client, ensureOpenAIResponsesImageGenerationToolChoiceAuto(body))
+				require.Equal(t, !tt.client, applyCodexImageGenerationBridgeInstructions(body))
+			}
+		})
+	}
+}
+
 func TestApplyCodexImageGenerationBridgeInstructions_AppendsBridgeOnce(t *testing.T) {
 	reqBody := map[string]any{
 		"model":        "gpt-5.4",

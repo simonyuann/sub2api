@@ -148,8 +148,6 @@ func trimOpenAIResponsesKnownCallIDPrefix(id string) string {
 	return id
 }
 
-const codexImageGenerationFunctionToolName = "image_gen.imagegen"
-
 const (
 	codexImageGenerationBridgeMarker = "<sub2api-codex-image-generation>"
 	codexImageGenerationBridgeText   = codexImageGenerationBridgeMarker + "\nWhen the user asks for raster image generation or editing, use the OpenAI Responses native `image_generation` tool attached to this request. The local Codex client may not expose an `image_gen` namespace, but that does not mean image generation is unavailable. Do not ask the user to switch to CLI fallback solely because `image_gen` is absent.\n</sub2api-codex-image-generation>"
@@ -716,8 +714,50 @@ func hasOpenAIImageGenerationTool(reqBody map[string]any) bool {
 }
 
 func hasCodexImageGenerationFunctionTool(reqBody map[string]any) bool {
-	return len(reqBody) > 0 &&
-		codexToolsContainFunctionName(reqBody["tools"], codexImageGenerationFunctionToolName)
+	if codexToolsOfferClientImageGeneration(reqBody["tools"]) {
+		return true
+	}
+	input, _ := reqBody["input"].([]any)
+	for _, raw := range input {
+		item, _ := raw.(map[string]any)
+		if firstNonEmptyString(item["type"]) == "additional_tools" &&
+			codexToolsOfferClientImageGeneration(item["tools"]) {
+			return true
+		}
+	}
+	return false
+}
+
+// Desktop consumes the result of its own image tool as a chat attachment.
+// Code mode publishes the callable in the schema of the custom exec tool.
+func codexToolsOfferClientImageGeneration(rawTools any) bool {
+	tools, _ := rawTools.([]any)
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		name := firstNonEmptyString(tool["name"])
+		switch firstNonEmptyString(tool["type"]) {
+		case "function":
+			if name == "" {
+				fn, _ := tool["function"].(map[string]any)
+				name = firstNonEmptyString(fn["name"])
+			}
+			if isOpenAIImageGenFunctionReference(firstNonEmptyString(tool["namespace"]), name) {
+				return true
+			}
+		case "namespace":
+			if name == "image_gen" && codexToolsContainFunctionName(tool["tools"], "imagegen") {
+				return true
+			}
+		case "custom":
+			if name == "exec" {
+				description, _ := tool["description"].(string)
+				if strings.Contains(description, "declare const tools: { image_gen__imagegen(args:") {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func toolsContainImageGeneration(rawTools any) bool {
