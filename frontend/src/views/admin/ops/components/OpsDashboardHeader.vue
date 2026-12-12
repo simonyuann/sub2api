@@ -7,10 +7,10 @@ import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { adminAPI } from '@/api'
-import { opsAPI, type OpsDashboardOverview, type OpsMetricThresholds, type OpsRealtimeTrafficSummary } from '@/api/admin/ops'
+import { opsAPI, type OpsDashboardOverview, type OpsMetricThresholds, type OpsRealtimeTrafficSummary, type OpsRealtimeTrafficSummaryResponse } from '@/api/admin/ops'
 import type { OpsRequestDetailsPreset } from './OpsRequestDetailsModal.vue'
 import { useAdminSettingsStore } from '@/stores'
-import { formatDateTimeLocalInput, formatNumber } from '@/utils/format'
+import { formatBytes, formatDateTimeLocalInput, formatNumber } from '@/utils/format'
 import { formatMemorySizeMB } from '../utils/opsFormatters'
 
 type RealtimeWindow = '1min' | '5min' | '30min' | '1h'
@@ -286,6 +286,25 @@ const totalRequestsLabel = computed(() => formatNumber(overview.value?.request_c
 const totalTokensLabel = computed(() => formatNumber(overview.value?.token_consumed ?? 0))
 
 const realtimeTrafficSummary = ref<OpsRealtimeTrafficSummary | null>(null)
+const uploadTotals = ref<OpsRealtimeTrafficSummaryResponse['responses_upload_since_start']>()
+const uploadSavings = computed(() => {
+  const stats = uploadTotals.value
+  if (!adminSettingsStore.opsRealtimeMonitoringEnabled || props.platform || props.groupId || !stats?.decoded_bytes) return null
+  const delta = stats.decoded_bytes - stats.wire_bytes
+  return {
+    label: t('admin.ops.uploadSavings', {
+      amount: (delta < 0 ? '-' : '') + formatBytes(Math.abs(delta)),
+      rate: (100 * delta / stats.decoded_bytes).toFixed(1)
+    }),
+    details: t('admin.ops.uploadDetails', {
+      wire: formatBytes(stats.wire_bytes),
+      decoded: formatBytes(stats.decoded_bytes),
+      requests: formatNumber(stats.requests),
+      compressed: formatNumber(stats.compressed),
+      staged: formatNumber(stats.staged)
+    })
+  }
+})
 const realtimeTrafficLoading = ref(false)
 
 function makeZeroRealtimeTrafficSummary(): OpsRealtimeTrafficSummary {
@@ -314,9 +333,11 @@ async function loadRealtimeTrafficSummary() {
       adminSettingsStore.setOpsRealtimeMonitoringEnabledLocal(false)
     }
     realtimeTrafficSummary.value = res?.summary ?? null
+    uploadTotals.value = res?.enabled ? res.responses_upload_since_start : undefined
   } catch (err) {
     console.error('[OpsDashboardHeader] Failed to load realtime traffic summary', err)
     realtimeTrafficSummary.value = null
+    uploadTotals.value = undefined
   } finally {
     realtimeTrafficLoading.value = false
   }
@@ -1189,8 +1210,12 @@ function handleToolbarRefresh() {
                 </div>
               </div>
 
-              <!-- Animated Pulse Line (Heart Beat Animation) -->
-              <div class="h-8 w-full overflow-hidden opacity-50">
+              <div v-if="uploadSavings" data-testid="upload-savings" class="flex flex-wrap items-center gap-x-2 text-xs text-gray-600 dark:text-gray-300">
+                <span class="font-medium tabular-nums">{{ uploadSavings.label }}</span>
+                <span>{{ t('admin.ops.uploadScope') }}</span>
+                <HelpTooltip :content="uploadSavings.details" />
+              </div>
+              <div v-else class="h-8 w-full overflow-hidden opacity-50">
                 <svg class="h-full w-full" viewBox="0 0 280 32" preserveAspectRatio="none">
                   <path
                     d="M0 16 Q 20 16, 40 16 T 80 16 T 120 10 T 160 22 T 200 16 T 240 16 T 280 16"

@@ -326,6 +326,7 @@ func (s *ResponsesUpload) Expand(c *gin.Context) {
 		return
 	}
 	c.Request.Body = bodyutil.NewPrereadBody(body)
+	bodyutil.RecordDecodedUpload(c.Request.Context(), len(token), len(body), "blocks")
 	c.Request.ContentLength = int64(len(body))
 	c.Request.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	c.Request.TransferEncoding = nil

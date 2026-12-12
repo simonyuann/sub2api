@@ -49,8 +49,9 @@ func (r *labReadTimeout) Read(p []byte) (int, error) {
 	r.remaining -= n
 	return n, err
 }
-func uploadTestRouter(s *ResponsesUpload, latency time.Duration) (*gin.Engine, *atomic.Int64) {
+func uploadTestRouter(s *ResponsesUpload, latency time.Duration, handlers ...gin.HandlerFunc) (*gin.Engine, *atomic.Int64) {
 	r := gin.New()
+	r.Use(handlers...)
 	var calls atomic.Int64
 	var failures sync.Map
 	var received [4]atomic.Int64
@@ -106,6 +107,66 @@ func uploadTestRouter(s *ResponsesUpload, latency time.Duration) (*gin.Engine, *
 	})
 	return r, &calls
 }
+func TestResponsesUploadAccounting(t *testing.T) {
+	r, _ := uploadTestRouter(NewResponsesUpload(64<<20), 0, Logger())
+	input := []byte(`{"input":"` + strings.Repeat("a", 2*uploadBlock) + `"}`)
+	send := func(method, path, typ, enc string, b []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		q := httptest.NewRequest(method, path, bytes.NewReader(b))
+		q.ContentLength = -1
+		q.Header.Set("Authorization", "Bearer alpha")
+		q.Header.Set("Content-Type", typ)
+		q.Header.Set("Content-Encoding", enc)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, q)
+		if w.Code >= 300 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return w
+	}
+	before := util.ResponsesUploadTotals()
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	compressed := enc.EncodeAll(input, nil)
+	send("POST", "/v1/responses", "application/json", "", input)
+	send("POST", "/v1/responses", "application/json", "zstd", compressed)
+	expected := before
+	expected.Wire += int64(len(input) + len(compressed))
+	expected.Decoded += int64(2 * len(input))
+	expected.Requests += 2
+	expected.Compressed++
+	if got := util.ResponsesUploadTotals(); got != expected {
+		t.Fatalf("direct uploads: got %+v, want %+v", got, expected)
+	}
+	manifest, _ := json.Marshal(uploadManifest{Size: len(input), Hash: hashBlock(input),
+		Blocks: []string{hashBlock(input[:uploadBlock]), hashBlock(input[uploadBlock : 2*uploadBlock]), hashBlock(input[2*uploadBlock:])}})
+	for i := 0; i < 2; i++ {
+		w := send("POST", uploadPath, "application/json", "", manifest)
+		var plan struct{ Ticket string }
+		if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			send("PUT", uploadPath+"/"+plan.Ticket+"/all", "application/octet-stream", "", input)
+		}
+		w = send("POST", "/v1/responses", uploadType, "", []byte(plan.Ticket))
+		wire, err := strconv.ParseInt(w.Header().Get("X-Lab-Upload-Bytes"), 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected.Wire += wire
+		expected.Decoded += int64(len(input))
+		expected.Requests++
+		expected.Staged++
+		if got := util.ResponsesUploadTotals(); got != expected {
+			t.Fatalf("blocks trial %d: got %+v, want %+v", i, got, expected)
+		}
+	}
+}
+
 func TestResponsesUploadIsolationRecoveryAndReplay(t *testing.T) {
 	s := NewResponsesUpload(64 << 20)
 	r, calls := uploadTestRouter(s, 0)

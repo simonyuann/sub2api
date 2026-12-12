@@ -1,14 +1,28 @@
 package middleware
 
 import (
+	"io"
+	"net/http"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
+
+type stagedBodyCounter struct {
+	io.ReadCloser
+	sample *httputil.UploadSample
+}
+
+func (r stagedBodyCounter) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	r.sample.Wire += int64(n)
+	return n, err
+}
 
 // Logger 请求日志中间件
 func Logger() gin.HandlerFunc {
@@ -18,6 +32,20 @@ func Logger() gin.HandlerFunc {
 
 		// 请求路径
 		path := c.Request.URL.Path
+		var sample *httputil.UploadSample
+		switch {
+		case c.Request.Method == http.MethodPost && (path == "/v1/responses" || path == "/v1/responses/compact"):
+			sample = &httputil.UploadSample{}
+			c.Request = c.Request.WithContext(httputil.WithUploadSample(c.Request.Context(), sample))
+		case c.Request.Method == http.MethodPost && path == uploadPath,
+			c.Request.Method == http.MethodPut && c.FullPath() == uploadPath+"/:ticket/:index":
+			// Charge staging separately so retries and abandoned plans are not free.
+			sample = &httputil.UploadSample{Mode: "stage"}
+			if c.Request.Body != nil {
+				c.Request.Body = stagedBodyCounter{c.Request.Body, sample}
+			}
+			path = uploadPath
+		}
 
 		// 处理请求
 		c.Next()
@@ -38,6 +66,9 @@ func Logger() gin.HandlerFunc {
 		platform, _ := c.Request.Context().Value(ctxkey.Platform).(string)
 		model, _ := c.Request.Context().Value(ctxkey.Model).(string)
 		reason, rejected := GetIngressRejectReason(c)
+		if sample != nil && sample.Mode != "" {
+			sample.Add()
+		}
 		if rejected {
 			recordIngressReject(c, reason)
 			allowed, droppedSummary := globalIngressRejectAccessSampler.allow(endTime)
@@ -61,6 +92,11 @@ func Logger() gin.HandlerFunc {
 			zap.String("protocol", protocol),
 			zap.String("method", method),
 			zap.String("path", path),
+		}
+		if sample != nil && sample.Mode != "" {
+			fields = append(fields, zap.String("upload_mode", sample.Mode),
+				zap.Int64("upload_wire_bytes", sample.Wire),
+				zap.Int64("upload_decoded_bytes", sample.Decoded))
 		}
 		if rejected {
 			fields = append(fields,

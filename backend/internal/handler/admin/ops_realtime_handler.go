@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -269,9 +270,13 @@ func (h *OpsHandler) GetRealtimeTrafficSummary(c *gin.Context) {
 	if summary != nil {
 		summary.Window = windowLabel
 	}
-	response.Success(c, gin.H{
+	data := gin.H{
 		"enabled":   true,
 		"summary":   summary,
 		"timestamp": endTime,
-	})
+	}
+	if platform == "" && groupID == nil {
+		data["responses_upload_since_start"] = httputil.ResponsesUploadTotals()
+	}
+	response.Success(c, data)
 }

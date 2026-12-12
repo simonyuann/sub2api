@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import OpsDashboardHeader from '../OpsDashboardHeader.vue'
-import type { OpsDashboardOverview } from '@/api/admin/ops'
+import { opsAPI, type OpsDashboardOverview } from '@/api/admin/ops'
 
 vi.mock('@/api', () => ({ adminAPI: { groups: { getAll: vi.fn().mockResolvedValue([]) } } }))
 vi.mock('@/api/admin/ops', () => ({ opsAPI: { getRealtimeTrafficSummary: vi.fn().mockResolvedValue({ enabled: true, summary: null }) } }))
@@ -20,6 +20,18 @@ function mountHeader(value = overview) {
 }
 
 describe('OpsDashboardHeader output TPS', () => {
+  it.each([[256, '75.0'], [1280, '-25.0']] as const)('scopes upload savings to unfiltered traffic for %i bytes', async (wire_bytes, rate) => {
+    vi.mocked(opsAPI.getRealtimeTrafficSummary).mockResolvedValueOnce({
+      enabled: true, summary: null,
+      responses_upload_since_start: { wire_bytes, decoded_bytes: 1024, requests: 3, compressed: 1, staged: 1 }
+    })
+    const wrapper = mountHeader()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="upload-savings"]').text()).toContain(`"rate":"${rate}"`)
+    await wrapper.setProps({ platform: 'openai' })
+    expect(wrapper.find('[data-testid="upload-savings"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
 
   it('shows per-request P50, slower-tail percentiles and sample count separately from traffic TPS', async () => {
     const wrapper = mountHeader({ ...overview, output_tps: { p5: 2.35, p10: 3.7, p50: 55, avg: 277.75, sample_count: 4 } })

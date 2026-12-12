@@ -442,6 +442,13 @@ export interface OpsRealtimeTrafficSummary {
 export interface OpsRealtimeTrafficSummaryResponse {
   enabled: boolean
   summary: OpsRealtimeTrafficSummary | null
+  responses_upload_since_start?: {
+    wire_bytes: number
+    decoded_bytes: number
+    requests: number
+    compressed: number
+    staged: number
+  }
   timestamp?: string
 }
 

@@ -120,6 +120,7 @@ func readRequestBodyWithBudget(req *http.Request) (requestBodyBuffer, error) {
 
 	enc := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
 	if enc == "" || enc == "identity" {
+		RecordDecodedUpload(req.Context(), len(raw.data), len(raw.data), "identity")
 		return raw, nil
 	}
 
@@ -129,6 +130,7 @@ func readRequestBodyWithBudget(req *http.Request) (requestBodyBuffer, error) {
 		return requestBodyBuffer{}, fmt.Errorf("decode Content-Encoding %q: %w", enc, err)
 	}
 
+	RecordDecodedUpload(req.Context(), len(raw.data), len(decoded.data), "compressed")
 	req.Header.Del("Content-Encoding")
 	req.Header.Del("Content-Length")
 	req.ContentLength = int64(len(decoded.data))
