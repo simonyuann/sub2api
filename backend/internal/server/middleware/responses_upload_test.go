@@ -279,12 +279,88 @@ func TestResponsesUploadLab(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, _ := uploadTestRouter(NewResponsesUpload(256<<20), 4670*time.Millisecond)
+	cache := NewResponsesUpload(256 << 20)
+	latency := 4670 * time.Millisecond
+	if os.Getenv("AIHUB_RESPONSES_UPLOAD_V2") == "1" {
+		cache.EnableContentBlocks()
+		latency = 0
+	}
+	r, _ := uploadTestRouter(cache, latency)
 	fmt.Printf("LAB_ADDR=%s\n", l.Addr())
 	srv := http.Server{Handler: r, ReadHeaderTimeout: 8 * time.Second, IdleTimeout: 60 * time.Second}
 	time.AfterFunc(15*time.Minute, func() { srv.Close() })
 	if err := srv.Serve(l); err != http.ErrServerClosed {
 		t.Fatal(err)
+	}
+}
+
+func TestResponsesUploadContentBlocks(t *testing.T) {
+	cache := NewResponsesUpload(64 << 20)
+	r, calls := uploadTestRouter(cache, 0)
+	send := func(method, path, key, typ string, b []byte, expected int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", typ)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != expected {
+			t.Fatalf("%s %s: want %d, got %d", method, path, expected, w.Code)
+		}
+		return w
+	}
+	first := []byte(`{"input":"` + strings.Repeat("x", 300000))
+	middle := bytes.Repeat([]byte("y"), 900000)
+	last := []byte(strings.Repeat("z", 920000) + `"}`)
+	input := bytes.Join([][]byte{first, middle, middle, last}, nil)
+	m := uploadManifest{Size: len(input), Hash: hashBlock(input),
+		Lengths: []int{len(first), len(middle), len(middle), len(last)},
+		Blocks:  []string{hashBlock(first), hashBlock(middle), hashBlock(middle), hashBlock(last)}}
+	raw, _ := json.Marshal(m)
+	send("POST", uploadPath, "alpha", "application/json", raw, 400)
+	cache.EnableContentBlocks()
+	for _, lengths := range [][]int{{}, {1, 2, 3, 4}, {uploadBlock + 1, 900000, 900000, 1},
+		{len(first), len(middle) + 1, len(middle) - 1, len(last)}, {len(first), len(middle), len(middle), len(last) - 1}} {
+		invalid := m
+		invalid.Lengths = lengths
+		b, _ := json.Marshal(invalid)
+		send("POST", uploadPath, "alpha", "application/json", b, 400)
+	}
+	cache.total = 512 << 20
+	send("POST", uploadPath, "alpha", "application/json", raw, 507)
+	cache.total = 0
+	plan := func(key, expected string) string {
+		w := send("POST", uploadPath, key, "application/json", raw, 200)
+		var p struct {
+			Version int
+			Missing []int
+			Ticket  string
+		}
+		if json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Version != 2 || fmt.Sprint(p.Missing) != expected {
+			t.Fatal(w.Body.String())
+		}
+		return p.Ticket
+	}
+	ticket := plan("alpha", "[0 1 3]")
+	path := uploadPath + "/" + ticket + "/missing"
+	send("PUT", path, "beta", "", first, 404)
+	send("PUT", path, "alpha", "", first, 422)
+	ticket = plan("alpha", "[1 3]")
+	path = uploadPath + "/" + ticket + "/missing"
+	send("PUT", path, "alpha", "", bytes.Repeat([]byte("a"), len(middle)), 422)
+	send("PUT", path, "alpha", "", bytes.Join([][]byte{middle, last}, nil), 204)
+	if calls.Load() != 0 {
+		t.Fatal("staging dispatched a request")
+	}
+	w := send("POST", "/v1/responses", "alpha", uploadType, []byte(ticket), 200)
+	if w.Header().Get("X-Lab-Sha256") != m.Hash || w.Header().Get("X-Aihub-Responses-Content-Blocks") != "1" {
+		t.Fatal("bad reconstruction or capability")
+	}
+	send("POST", "/v1/responses", "alpha", uploadType, []byte(ticket), 409)
+	plan("alpha", "[]")
+	plan("beta", "[0 1 3]")
+	if calls.Load() != 1 {
+		t.Fatal("ticket replayed")
 	}
 }
 

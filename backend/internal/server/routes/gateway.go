@@ -208,12 +208,7 @@ func RegisterGatewayRoutes(
 	gateway.Use(endpointNorm)
 	gateway.Use(gin.HandlerFunc(apiKeyAuth))
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
-	if os.Getenv("AIHUB_RESPONSES_UPLOAD_V1") == "1" {
-		uploads := middleware.NewResponsesUpload(cfg.Gateway.MaxBodySize)
-		gateway.POST("/sub2api/upload", uploads.Plan)
-		gateway.PUT("/sub2api/upload/:ticket/:index", uploads.Put)
-		gateway.Use(uploads.Expand)
-	}
+	registerResponsesUploads(gateway, cfg.Gateway.MaxBodySize)
 
 	gateway.Use(groupModelAllowlist)
 	gateway.Use(rejectConflictingFields)
@@ -534,6 +529,21 @@ func RegisterGatewayRoutes(
 		antigravityV1Beta.POST("/models/*modelAction", h.Gateway.GeminiV1BetaModels)
 	}
 
+}
+
+// Only staging may precede model checks. Expand restores the authenticated
+// body before the allowlist, routing and prompt audit see it.
+func registerResponsesUploads(gateway *gin.RouterGroup, maxBody int64) {
+	if os.Getenv("AIHUB_RESPONSES_UPLOAD_V1") != "1" {
+		return
+	}
+	uploads := middleware.NewResponsesUpload(maxBody)
+	if os.Getenv("AIHUB_RESPONSES_UPLOAD_V2") == "1" {
+		uploads.EnableContentBlocks()
+	}
+	gateway.POST("/sub2api/upload", uploads.Plan)
+	gateway.PUT("/sub2api/upload/:ticket/:index", uploads.Put)
+	gateway.Use(uploads.Expand)
 }
 
 func dispatchCodexModelsGateway(c *gin.Context, openAIHandler, generatedHandler gin.HandlerFunc) {

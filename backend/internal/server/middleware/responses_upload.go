@@ -20,6 +20,7 @@ const uploadBlock = 1 << 20
 const uploadTTL = 10 * time.Minute
 const uploadType = "application/vnd.aihub.upload-ticket"
 const uploadPath = "/v1/sub2api/upload"
+const uploadBatchLimit = 8 << 20
 
 type blockKey struct {
 	owner int64
@@ -34,6 +35,26 @@ type uploadManifest struct {
 	Size     int      `json:"size"`
 	Hash     string   `json:"hash"`
 	Blocks   []string `json:"blocks"`
+	Lengths  []int    `json:"lengths,omitempty"`
+}
+
+// V2 lets the client choose content boundaries. Never allocate from an
+// unvalidated length, even for a block that appears to be cached.
+func (m uploadManifest) validLayout(v2 bool) bool {
+	if m.Lengths == nil {
+		return len(m.Blocks) == m.count()
+	}
+	if !v2 || m.FineTail || m.Size > 64<<20 || len(m.Lengths) != len(m.Blocks) || len(m.Lengths) > 300 {
+		return false
+	}
+	total := 0
+	for i, n := range m.Lengths {
+		if n <= 0 || n > uploadBlock || (n < 16<<10 && i != len(m.Lengths)-1) {
+			return false
+		}
+		total += n
+	}
+	return total == m.Size
 }
 
 func (m uploadManifest) tailStep() int {
@@ -47,6 +68,9 @@ func (m uploadManifest) count() int {
 	return m.Size/uploadBlock + (tail+m.tailStep()-1)/m.tailStep()
 }
 func (m uploadManifest) span(i int) int {
+	if m.Lengths != nil {
+		return m.Lengths[i]
+	}
 	full := m.Size / uploadBlock
 	if i < full {
 		return uploadBlock
@@ -56,23 +80,29 @@ func (m uploadManifest) span(i int) int {
 
 type uploadTicket struct {
 	manifest uploadManifest
+	missing  []int
 	until    time.Time
 }
 
 // Volatile and scoped to an authenticated key. Only a consumed ticket reaches the model handler.
 type ResponsesUpload struct {
-	mu        sync.Mutex
-	maxBody   int64
-	blocks    map[blockKey]storedBlock
-	tickets   map[blockKey]uploadTicket
-	perKey    map[int64]int
-	total     int
-	timer     *time.Timer
-	receivers chan struct{}
+	mu            sync.Mutex
+	contentBlocks bool
+	maxBody       int64
+	blocks        map[blockKey]storedBlock
+	tickets       map[blockKey]uploadTicket
+	perKey        map[int64]int
+	total         int
+	timer         *time.Timer
+	receivers     chan struct{}
 }
 
 func NewResponsesUpload(maxBody int64) *ResponsesUpload {
 	return &ResponsesUpload{maxBody: min(int64(256<<20), maxBody), blocks: make(map[blockKey]storedBlock), tickets: make(map[blockKey]uploadTicket), perKey: make(map[int64]int), receivers: make(chan struct{}, 8)}
+}
+
+func (s *ResponsesUpload) EnableContentBlocks() {
+	s.contentBlocks = true
 }
 
 // One timer per active cache. Idle gateways release the data too.
@@ -126,15 +156,17 @@ func (s *ResponsesUpload) Plan(c *gin.Context) {
 	}
 	b, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 24<<10))
 	var m uploadManifest
-	if err != nil || json.Unmarshal(b, &m) != nil || m.Size < 2<<20 || int64(m.Size) > s.maxBody || !validBlockHash(m.Hash) || len(m.Blocks) != m.count() {
+	if err != nil || json.Unmarshal(b, &m) != nil || m.Size < 2<<20 || int64(m.Size) > s.maxBody || !validBlockHash(m.Hash) || !m.validLayout(s.contentBlocks) {
 		c.AbortWithStatus(400)
 		return
 	}
-	for _, id := range m.Blocks {
-		if !validBlockHash(id) {
+	sizes := make(map[string]int, len(m.Blocks))
+	for i, id := range m.Blocks {
+		if !validBlockHash(id) || (sizes[id] != 0 && sizes[id] != m.span(i)) {
 			c.AbortWithStatus(400)
 			return
 		}
+		sizes[id] = m.span(i)
 	}
 	var random [24]byte
 	rand.Read(random[:])
@@ -155,6 +187,7 @@ func (s *ResponsesUpload) Plan(c *gin.Context) {
 	}
 	missing := make([]int, 0, len(m.Blocks))
 	seen := make(map[string]bool)
+	newBytes, newBlocks := 0, 0
 	for i, id := range m.Blocks {
 		k := blockKey{key.ID, id}
 		if stored, ok := s.blocks[k]; ok && now.Before(stored.until) {
@@ -162,14 +195,29 @@ func (s *ResponsesUpload) Plan(c *gin.Context) {
 			s.blocks[k] = stored
 		} else if !seen[id] {
 			missing = append(missing, i)
+			if !ok {
+				newBytes += m.span(i)
+				newBlocks++
+			}
 		}
 		seen[id] = true
 	}
-	s.tickets[blockKey{key.ID, token}] = uploadTicket{m, until}
+	// Avoid asking for a large PUT when the cache is already full. store
+	// checks again under the lock because other uploads can finish first.
+	if !s.fitsLocked(key.ID, newBytes, newBlocks) {
+		s.mu.Unlock()
+		c.AbortWithStatus(http.StatusInsufficientStorage)
+		return
+	}
+	s.tickets[blockKey{key.ID, token}] = uploadTicket{manifest: m, missing: missing, until: until}
 	s.scheduleLocked()
 	s.mu.Unlock()
 	c.Header("Cache-Control", "no-store")
-	c.JSON(200, gin.H{"version": 1, "whole": true, "ticket": token, "missing": missing})
+	version := 1
+	if m.Lengths != nil {
+		version = 2
+	}
+	c.JSON(200, gin.H{"version": version, "whole": true, "ticket": token, "missing": missing})
 }
 
 func (s *ResponsesUpload) Put(c *gin.Context) {
@@ -188,12 +236,27 @@ func (s *ResponsesUpload) Put(c *gin.Context) {
 	}
 	first, last := 0, len(ticket.manifest.Blocks)
 	wireLimit := int64(ticket.manifest.Size)
-	if c.Param("index") == "all" {
+	switch c.Param("index") {
+	case "all":
 		if ticket.manifest.Size > 64<<20 {
 			c.AbortWithStatus(413)
 			return
 		}
-	} else {
+	case "missing":
+		if ticket.manifest.Lengths == nil || len(ticket.missing) == 0 {
+			c.AbortWithStatus(400)
+			return
+		}
+		wireLimit = 0
+		for _, i := range ticket.missing {
+			wireLimit += int64(ticket.manifest.span(i))
+		}
+		if wireLimit > uploadBatchLimit {
+			c.AbortWithStatus(413)
+			return
+		}
+		last = len(ticket.missing)
+	default:
 		index, err := strconv.Atoi(c.Param("index"))
 		if err != nil || index < 0 || index >= last {
 			c.AbortWithStatus(404)
@@ -224,7 +287,11 @@ func (s *ResponsesUpload) Put(c *gin.Context) {
 		c.AbortWithStatus(415)
 		return
 	}
-	for i := first; i < last; i++ {
+	for pos := first; pos < last; pos++ {
+		i := pos
+		if c.Param("index") == "missing" {
+			i = ticket.missing[pos]
+		}
 		expected := ticket.manifest.span(i)
 		data := make([]byte, expected)
 		if _, err := io.ReadFull(reader, data); err != nil {
@@ -255,6 +322,10 @@ func (s *ResponsesUpload) Put(c *gin.Context) {
 	c.Status(204)
 }
 
+func (s *ResponsesUpload) fitsLocked(owner int64, size, count int) bool {
+	return s.total+size <= 512<<20 && s.perKey[owner]+size <= 256<<20 && len(s.blocks)+count <= 4096
+}
+
 // Verified blocks remain available if a later socket read fails.
 func (s *ResponsesUpload) store(k blockKey, data []byte) bool {
 	s.mu.Lock()
@@ -264,7 +335,7 @@ func (s *ResponsesUpload) store(k blockKey, data []byte) bool {
 		s.blocks[k] = old
 		return true
 	}
-	if s.total+len(data) > 512<<20 || s.perKey[k.owner]+len(data) > 256<<20 || len(s.blocks) >= 4096 {
+	if !s.fitsLocked(k.owner, len(data), 1) {
 		return false
 	}
 	s.blocks[k] = storedBlock{data, time.Now().Add(uploadTTL)}
@@ -277,6 +348,9 @@ func (s *ResponsesUpload) store(k blockKey, data []byte) bool {
 func (s *ResponsesUpload) Expand(c *gin.Context) {
 	if c.FullPath() == "/v1/responses" || c.FullPath() == "/v1/models" {
 		c.Header("X-Aihub-Responses-Upload", "1")
+		if s.contentBlocks {
+			c.Header("X-Aihub-Responses-Content-Blocks", "1")
+		}
 	}
 
 	if c.Request.Method != "POST" || c.FullPath() != "/v1/responses" || c.GetHeader("Content-Type") != uploadType {
