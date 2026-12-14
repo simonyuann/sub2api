@@ -75,7 +75,7 @@ const statusLabel = (value: string) => t(`videoTasks.statuses.${statuses.include
 const columns = computed(() => ['task_id', 'model', 'status', 'api_key_name', 'prompt_summary', 'output_count', 'created_at', 'generation_duration_ms', 'actual_cost', 'actions'].map(key => ({ key, label: t(`videoTasks.columns.${key}`) })))
 const formatDate = (value: string) => new Intl.DateTimeFormat(locale.value, { dateStyle: 'short', timeStyle: 'medium', timeZone: timezone }).format(new Date(value))
 const duration = (value: number | null) => value == null ? unknown.value : `${(value / 1000).toFixed(1)} s`
-const cost = (value: string | null) => value == null ? unknown.value : `$${value} USD`
+const cost = (value: string | null) => value == null ? unknown.value : `¥${value} CNY`
 const copied = ref(false)
 async function copyID(value: string) { copied.value = false; try { await navigator.clipboard.writeText(value); copied.value = true } catch { /* The selectable task ID remains available. */ } }
 const detailFields = computed(() => {

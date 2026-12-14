@@ -94,7 +94,7 @@ const paymentEnabled = computed(() => appStore.cachedPublicSettings?.payment_ena
 const subscriptionsEnabled = computed(() => resolveFeatureFlag(appStore.cachedPublicSettings, FeatureFlags.subscription))
 const canRecharge = computed(() => paymentEnabled.value && appStore.cachedPublicSettings?.payment_balance_disabled !== true)
 const formatMoney = (value: number | undefined) => typeof value === 'number' && Number.isFinite(value) ? `¥${value.toFixed(2)}` : '—'
-const formatCost = (value: number | undefined) => typeof value === 'number' && Number.isFinite(value) ? `$${value.toFixed(4)}` : '—'
+const formatCost = (value: number | undefined) => typeof value === 'number' && Number.isFinite(value) ? `¥${value.toFixed(4)}` : '—'
 const balance = computed(() => formatMoney(authStore.user?.balance))
 const frozenBalance = computed(() => formatMoney(authStore.user ? authStore.user.frozen_balance ?? 0 : undefined))
 const totalBalance = computed(() => formatMoney(authStore.user ? authStore.user.balance + (authStore.user.frozen_balance ?? 0) : undefined))

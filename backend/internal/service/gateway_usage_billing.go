@@ -975,7 +975,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 
 	// Use the same model choice for billed usage and the preview helpers.
 	billingModel := s.recordUsageBillingModel(ctx, apiKey, result, input.ChannelUsageFields, account)
-	cacheStorageCost := s.cacheStorageCost(result, billingModel)
+	cacheStorageCost := s.cacheStorageCost(result, billingModel, pricingAt)
 
 	// 确定 RequestedModel（渠道映射前的原始模型）
 	requestedModel := result.Model
@@ -1199,12 +1199,12 @@ func (s *GatewayService) cacheStoragePrice(result *ForwardResult, billingModel s
 	return 0
 }
 
-// cacheStorageCost 返回 result 的显式缓存存储费（USD，倍率前）。
-func (s *GatewayService) cacheStorageCost(result *ForwardResult, billingModel string) float64 {
+// cacheStorageCost 返回 result 的显式缓存存储费（账本币种，倍率前），扣费和账号统计共用。
+func (s *GatewayService) cacheStorageCost(result *ForwardResult, billingModel string, pricingAt time.Time) float64 {
 	if result.CacheStorageTokenHours <= 0 {
 		return 0
 	}
-	return result.CacheStorageTokenHours * s.cacheStoragePrice(result, billingModel)
+	return result.CacheStorageTokenHours * s.cacheStoragePrice(result, billingModel) * billingcurrency.At(pricingAt).Rate
 }
 
 // isCacheStorageOnlyResult 判断 result 是否只有显式缓存存储费（延长有效期）：不含 token 用量，不算一次模型请求。
@@ -1332,12 +1332,13 @@ func (s *GatewayService) calculateRecordUsageCost(
 		}
 	}
 	// 显式缓存存储费同为叠加 surcharge，与 token 费用使用同一计费模型与倍率。
-	if storageCost := s.cacheStorageCost(result, billingModel); storageCost > 0 {
-		if billingcurrency.Enabled() {
-			storageCost *= billingcurrency.At(pricingAt).Rate
-		}
+	if storageCost := s.cacheStorageCost(result, billingModel, pricingAt); storageCost > 0 {
 		if tokenCost == nil {
 			tokenCost = &CostBreakdown{}
+		}
+		if !tokenCost.currencyConverted && billingcurrency.Enabled() {
+			fx := billingcurrency.At(pricingAt)
+			tokenCost.BillingCurrency, tokenCost.FXRate, tokenCost.currencyConverted = fx.Currency, fx.Rate, true
 		}
 		tokenCost.TotalCost += storageCost
 		tokenCost.ActualCost += storageCost * multiplier

@@ -45,7 +45,7 @@
           </div>
           <dl class="okx-order-details">
             <div><dt>{{ t('payment.okxPay.method') }}</dt><dd>{{ t('payment.okxPay.transferMethod') }}</dd></div>
-            <div v-if="order.order_type !== 'subscription'"><dt>{{ t('payment.okxPay.credited') }}</dt><dd>USD {{ order.amount.toFixed(2) }}</dd></div>
+            <div v-if="order.order_type !== 'subscription'"><dt>{{ t('payment.okxPay.credited') }}</dt><dd>CNY {{ order.amount.toFixed(2) }}</dd></div>
             <div v-else><dt>{{ t('payment.okxPay.orderType') }}</dt><dd>{{ t('payment.okxPay.subscription') }}</dd></div>
             <div><dt>{{ t('payment.okxPay.expires') }}</dt><dd>{{ new Date(order.expires_at).toLocaleString() }}</dd></div>
           </dl>

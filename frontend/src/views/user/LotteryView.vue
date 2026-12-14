@@ -85,7 +85,7 @@
               <div v-if="pool.mode === 'cumulative'" class="progress-group">
                 <div class="progress-label">
                   <span>{{ t('lottery.progress') }}</span>
-                  <span class="tabular-nums">{{ money(pool.progress) }} / {{ money(pool.threshold) }} USD</span>
+                  <span class="tabular-nums">{{ money(pool.progress) }} / {{ money(pool.threshold) }} CNY</span>
                 </div>
                 <progress :value="pool.progress" :max="pool.threshold" :aria-label="t('lottery.progress')" class="lottery-progress"></progress>
               </div>
@@ -119,7 +119,7 @@
                   <PrizeIcon :kind="prize.kind" :color="prizeColor(prize, pool.prizes)" />
                   <div class="min-w-0 flex-1">
                     <p class="prize-value" :class="{ 'has-long-value': prizeValue(prize).length > 10 }">
-                      {{ prizeValue(prize) }}<span v-if="prize.kind === 'balance'" class="prize-unit">USD</span>
+                      {{ prizeValue(prize) }}<span v-if="prize.kind === 'balance'" class="prize-unit">CNY</span>
                     </p>
                     <h3 class="prize-name">{{ prize.name }}</h3>
                     <p v-if="prize.kind === 'subscription'" class="mt-1 break-words text-xs text-gray-500 dark:text-gray-400">{{ prize.plan_name }}</p>
@@ -196,7 +196,7 @@
             <p class="text-sm font-medium">{{ t('lottery.confirmedResults', { count: results.length }) }}</p>
             <p v-if="hasBalanceResult" class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('lottery.balanceTotal') }}</p>
           </div>
-          <strong v-if="hasBalanceResult" data-testid="result-balance-total" class="result-total">+{{ money(resultBalance) }}<span>USD</span></strong>
+          <strong v-if="hasBalanceResult" data-testid="result-balance-total" class="result-total">+{{ money(resultBalance) }}<span>CNY</span></strong>
         </div>
         <div class="result-list" :class="{ 'is-single': results.length === 1 }">
           <article v-for="result in results" :key="result.id" class="result-item">
@@ -204,7 +204,7 @@
             <div class="result-copy">
               <p v-if="result.prize.kind !== 'text'" class="result-value">
                 {{ result.prize.kind === 'balance' ? '+' + money(result.prize.amount) : t('lottery.days', { days: result.prize.validity_days }) }}
-                <span v-if="result.prize.kind === 'balance'" class="prize-unit">USD</span>
+                <span v-if="result.prize.kind === 'balance'" class="prize-unit">CNY</span>
               </p>
               <h3 class="break-words font-semibold">{{ result.prize.name }}</h3>
               <p v-if="result.prize.kind === 'subscription'" class="mt-1 break-words text-sm text-gray-500 dark:text-gray-400">{{ result.prize.plan_name }}</p>

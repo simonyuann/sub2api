@@ -273,7 +273,8 @@ describe('LotteryView', () => {
   it('does not send a draw if its retry key cannot be saved', async () => {
     const wrapper = render()
     await flushPromises()
-    const save = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Storage full') })
+    const storage = localStorage instanceof Storage ? Storage.prototype : localStorage
+    const save = vi.spyOn(storage, 'setItem').mockImplementation(() => { throw new Error('Storage full') })
     await drawButton(wrapper).trigger('click')
     await flushPromises()
     expect(draw).not.toHaveBeenCalled()
@@ -299,7 +300,7 @@ describe('LotteryView', () => {
     await wrapper.get('input[value="3"]').setValue()
     await drawButton(wrapper).trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-testid="result-balance-total"]').text()).toBe('+0.3USD')
+    expect(wrapper.get('[data-testid="result-balance-total"]').text()).toBe('+0.3CNY')
     expect(wrapper.findAll('.result-item')).toHaveLength(3)
     expect(wrapper.get('.result-text').text()).toBe('First line\nFull reward details')
     wrapper.unmount()

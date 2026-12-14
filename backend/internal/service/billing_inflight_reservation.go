@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/billingcurrency"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/google/uuid"
@@ -577,6 +578,10 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 		resolved = d.resolver.Resolve(ctx, in)
 	}
 
+	// Only raw catalog prices need FX; exported BillingService methods
+	// already return ledger values. Compare estimates in the same currency.
+	pricingAt := RequestPricingAtFromContext(ctx)
+	fx := billingcurrency.At(pricingAt).Rate
 	inputTokens, outputTokens := tokenCounts(cfg, req.BodyBytes, req.MaxTokens)
 	tokenCost := func() float64 {
 		var pricing *ModelPricing
@@ -589,7 +594,7 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 		if pricing == nil {
 			return 0
 		}
-		return (float64(inputTokens)*pricing.InputPricePerToken + float64(outputTokens)*pricing.OutputPricePerToken) * textRate
+		return (float64(inputTokens)*pricing.InputPricePerToken + float64(outputTokens)*pricing.OutputPricePerToken) * textRate * fx
 	}
 
 	var cost float64
@@ -597,12 +602,12 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 	switch req.Kind {
 	case InflightEstimateImage:
 		if perRequestMode {
-			cost = maxPerRequestPrice(resolved) * float64(units) * imageRate
+			cost = maxPerRequestPrice(resolved) * float64(units) * imageRate * fx
 		}
 		if d.billing != nil {
 			cfgImg := imagePriceConfigFromAPIKey(apiKey)
 			for _, tier := range []string{ImageBillingSize1K, ImageBillingSize2K, ImageBillingSize4K} {
-				if b := d.billing.CalculateImageCost(model, tier, units, cfgImg, imageRate); b != nil && b.ActualCost > cost {
+				if b := d.billing.CalculateImageCost(model, tier, units, cfgImg, imageRate, pricingAt); b != nil && b.ActualCost > cost {
 					cost = b.ActualCost
 				}
 			}
@@ -616,15 +621,15 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 			if req.UseRequestedVideoDuration && resolved.Mode == BillingModeVideo {
 				billableUnits *= float64(req.VideoDurationSeconds)
 			}
-			cost = maxPerRequestPrice(resolved) * billableUnits * math.Max(textRate, imageRate)
+			cost = maxPerRequestPrice(resolved) * billableUnits * math.Max(textRate, imageRate) * fx
 		}
 		if d.billing != nil {
 			duration := req.VideoDurationSeconds
 			if !req.UseRequestedVideoDuration {
 				duration = NormalizeVideoBillingDurationSecondsOrDefault(duration)
 			}
-			if b := d.billing.calculateVideoCost(model, req.VideoResolution, units, duration, videoPriceConfigFromAPIKey(apiKey), math.Max(textRate, imageRate)); b != nil && b.ActualCost > cost {
-				cost = b.ActualCost
+			if b := d.billing.calculateVideoCost(model, req.VideoResolution, units, duration, videoPriceConfigFromAPIKey(apiKey), math.Max(textRate, imageRate)); b != nil && b.ActualCost*fx > cost {
+				cost = b.ActualCost * fx
 			}
 		}
 	case InflightEstimateAudio:
@@ -633,10 +638,10 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 			if u <= 0 {
 				u = 1
 			}
-			cost = maxPerRequestPrice(resolved) * u * textRate
+			cost = maxPerRequestPrice(resolved) * u * textRate * fx
 		}
 		if d.billing != nil && req.AudioUnits > 0 {
-			if b := d.billing.CalculateAudioCost(req.AudioMode, req.AudioUnits, groupAudioPriceConfigFromAPIKey(apiKey), textRate); b != nil && b.ActualCost > cost {
+			if b := d.billing.CalculateAudioCost(req.AudioMode, req.AudioUnits, groupAudioPriceConfigFromAPIKey(apiKey), textRate, pricingAt); b != nil && b.ActualCost > cost {
 				cost = b.ActualCost
 			}
 		}
@@ -646,14 +651,14 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 			if resolved.Mode == BillingModeImage {
 				rate = imageRate
 			}
-			cost = maxPerRequestPrice(resolved) * float64(units) * rate
+			cost = maxPerRequestPrice(resolved) * float64(units) * rate * fx
 		} else if req.Kind != InflightEstimatePerRequest {
 			cost = tokenCost()
 		}
 	}
 	if req.SearchCalls > 0 {
 		if d.billing != nil {
-			if b := d.billing.CalculateSearchCost(req.SearchCalls, groupSearchPricePer1kFromAPIKey(apiKey), textRate); b != nil && b.ActualCost > 0 {
+			if b := d.billing.CalculateSearchCost(req.SearchCalls, groupSearchPricePer1kFromAPIKey(apiKey), textRate, pricingAt); b != nil && b.ActualCost > 0 {
 				cost += b.ActualCost
 			}
 		}
@@ -664,7 +669,7 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 	return cost
 }
 
-// estimate 返回保守的单请求费用（USD，已乘倍率）；无法定价返回 (0,false)。
+// estimate 返回保守的单请求费用（账本币种，已乘倍率）；无法定价返回 (0,false)。
 func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req InflightEstimateRequest) (float64, bool) {
 	cost, known := d.estimateBase(ctx, apiKey, req)
 	if known {
@@ -675,7 +680,7 @@ func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req 
 
 func (d inflightEstimateDeps) estimateBase(ctx context.Context, apiKey *APIKey, req InflightEstimateRequest) (float64, bool) {
 	if req.MiniMaxH3BaseCost != nil && apiKey != nil && apiKey.Group != nil {
-		cost := *req.MiniMaxH3BaseCost * math.Max(0, apiKey.Group.RateMultiplier)
+		cost := *req.MiniMaxH3BaseCost * math.Max(0, apiKey.Group.RateMultiplier) * billingcurrency.At(RequestPricingAtFromContext(ctx)).Rate
 		return cost, validCost(cost)
 	}
 	if apiKey == nil || apiKey.User == nil {
@@ -772,7 +777,7 @@ func EstimateInflightReservationCost(billing *BillingService, cfg config.Infligh
 		return 0, false
 	}
 	inputTokens, outputTokens := tokenCounts(cfg, bodyBytes, maxTokens)
-	cost := (float64(inputTokens)*pricing.InputPricePerToken + float64(outputTokens)*pricing.OutputPricePerToken) * rateMultiplier
+	cost := (float64(inputTokens)*pricing.InputPricePerToken + float64(outputTokens)*pricing.OutputPricePerToken) * rateMultiplier * billingcurrency.At(time.Time{}).Rate
 	if !validCost(cost) {
 		return 0, false
 	}

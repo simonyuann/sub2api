@@ -1055,7 +1055,7 @@
                   :placeholder="t('teams.common.unlimited')"
                 >
                   <template #leading>
-                    <span class="text-xs text-muted">$</span>
+                    <span class="text-xs text-muted">¥</span>
                   </template>
                 </UInput>
               </UFormField>
@@ -1070,7 +1070,7 @@
                   :placeholder="t('teams.common.unlimited')"
                 >
                   <template #leading>
-                    <span class="text-xs text-muted">$</span>
+                    <span class="text-xs text-muted">¥</span>
                   </template>
                 </UInput>
               </UFormField>
@@ -1171,7 +1171,7 @@
         <UFormField :label="t('teams.members.quotaLimitLabel')" :hint="t('teams.members.quotaLimitHint')">
           <UInput v-model.number="memberEditForm.quota_limit" type="number" min="0" step="any" class="w-full">
             <template #leading>
-              <span class="text-xs text-muted">$</span>
+              <span class="text-xs text-muted">¥</span>
             </template>
           </UInput>
         </UFormField>
@@ -1431,7 +1431,7 @@
             data-testid="deposit-amount-input"
           >
             <template #leading>
-              <span class="text-xs text-muted">$</span>
+              <span class="text-xs text-muted">¥</span>
             </template>
           </UInput>
         </UFormField>
@@ -1485,7 +1485,7 @@
             data-testid="withdraw-amount-input"
           >
             <template #leading>
-              <span class="text-xs text-muted">$</span>
+              <span class="text-xs text-muted">¥</span>
             </template>
           </UInput>
         </UFormField>

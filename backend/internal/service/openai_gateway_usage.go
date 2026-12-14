@@ -740,8 +740,14 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	longContextBillingGate *bool,
 	modelLongContextExempt bool,
 	pricingAt time.Time,
-) (*CostBreakdown, error) {
+) (ledgerCost *CostBreakdown, ledgerErr error) {
 	billingModel := firstUsageBillingModel(billingModels)
+	// Video snapshots are USD. Other paths may already have converted the
+	// breakdown; convertBillingCurrency checks the flag before applying FX.
+	defer func() { convertBillingCurrency(ledgerCost, pricingAt, ctx, billingModel) }()
+	if !pricingAt.IsZero() {
+		ctx = context.WithValue(ctx, openAIPricingAtCtxKey{}, pricingAt)
+	}
 	if result != nil && result.WanBaseCost != nil && result.VideoCount > 0 {
 		return &CostBreakdown{TotalCost: *result.WanBaseCost, ActualCost: *result.WanBaseCost * videoMultiplier, BillingMode: string(BillingModeVideo)}, nil
 	}
@@ -770,7 +776,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 			return s.billingService.CalculateCostUnified(CostInput{
 				Ctx: ctx, Model: billingModel, GroupID: &gid, Group: apiKey.Group,
 				UsageUnits: result.AudioUsage.DurationOrUnits, SizeTier: result.AudioUsage.Mode,
-				RateMultiplier: webSearchMultiplier, Resolver: s.resolver, Resolved: resolved,
+				RateMultiplier: webSearchMultiplier, PricingAt: pricingAt, Resolver: s.resolver, Resolved: resolved,
 				ReasoningEffort: optionalStringValue(result.ReasoningEffort),
 			})
 		}
@@ -967,6 +973,7 @@ func (s *OpenAIGatewayService) calculateOpenAIImageCost(
 			GroupID:         &gid,
 			Group:           apiKey.Group,
 			RequestCount:    result.ImageCount,
+			PricingAt:       pricingAt,
 			SizeTier:        sizeTier,
 			ReasoningEffort: optionalStringValue(result.ReasoningEffort),
 			RateMultiplier:  multiplier,
@@ -1081,6 +1088,7 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 			GroupID:         &gid,
 			Group:           apiKey.Group,
 			RequestCount:    videoCount,
+			PricingAt:       pricingAt,
 			UsageUnits:      units,
 			SizeTier:        resolution,
 			ReasoningEffort: optionalStringValue(result.ReasoningEffort),

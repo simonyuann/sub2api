@@ -55,7 +55,7 @@ const visible = computed(() => state.value && (
 
 function money(amount: string): string {
   const [whole, fraction = ''] = amount.split('.')
-  return `$${whole}.${fraction.replace(/0+$/, '').padEnd(2, '0')}`
+  return `¥${whole}.${fraction.replace(/0+$/, '').padEnd(2, '0')}`
 }
 
 async function load(beforeId = 0) {

@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/billingcurrency"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -183,10 +184,18 @@ func (h *ModelPlazaHandler) Get(c *gin.Context) {
 			}
 		}
 	}
+	currency := visiblePlazaCurrency(rt.Currency, out)
+	rate := rt.USDToCNYRate
+	if billingcurrency.Enabled() {
+		// Price cards are USD inputs. Only ledger entries are already in CNY.
+		currency.WalletCurrency, currency.WalletUnitValue = "USD", 1
+		currency.CustomerCurrency = "CNY"
+		rate = billingcurrency.Info().Rate
+	}
 	response.Success(c, modelPlazaResponse{
 		Description:  rt.Description,
-		USDToCNYRate: rt.USDToCNYRate,
-		Currency:     visiblePlazaCurrency(rt.Currency, out),
+		USDToCNYRate: rate,
+		Currency:     currency,
 		Groups:       out,
 	})
 }

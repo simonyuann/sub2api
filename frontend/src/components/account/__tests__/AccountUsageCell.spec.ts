@@ -157,22 +157,16 @@ describe('AccountUsageCell', () => {
       },
       global: { stubs: cnUsageCellStubs }
     })
-    await flushPromises()
-    expect(wrapper.text()).toContain('56 req')
-    expect(wrapper.find('[title="usage.accountBilled"]').text()).toBe('A ¥2.6')
-    expect(wrapper.find('[title="usage.userBilled"]').text()).toBe('· U ¥0.0034')
-    wrapper.unmount()
-  })
 
     expect(wrapper.find('.animate-pulse').exists()).toBe(true)
     await wrapper.setProps({
       todayStatsLoading: false,
       todayStats: { requests: 1200, tokens: 75_100_000, cost: 67.83, standard_cost: 67.83, user_cost: 15.63 }
     })
-    await flushPromises()
-    expect(wrapper.text()).toContain('0 req')
-    expect(wrapper.find('[title="usage.accountBilled"]').text()).toBe('A ¥0.0')
-    expect(wrapper.find('[title="usage.userBilled"]').exists()).toBe(false)
+    expect(wrapper.findAll('span').map(badge => badge.text())).toEqual([
+      '1.2K req', '75.1M', 'A ¥67.8', 'U ¥15.6'
+    ])
+    expect(wrapper.find('[data-test="cn-balance-cell"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -304,8 +298,8 @@ describe('AccountUsageCell', () => {
     })
     await flushPromises()
     expect(wrapper.text()).toContain('56 req')
-    expect(wrapper.find('[title="usage.accountBilled"]').text()).toBe('A $2.63')
-    expect(wrapper.find('[title="usage.userBilled"]').text()).toBe('· U $0.00')
+    expect(wrapper.find('[title="usage.accountBilled"]').text()).toBe('A ¥2.6')
+    expect(wrapper.find('[title="usage.userBilled"]').text()).toBe('· U ¥0.0034')
     wrapper.unmount()
   })
 
@@ -320,7 +314,7 @@ describe('AccountUsageCell', () => {
     })
     await flushPromises()
     expect(wrapper.text()).toContain('0 req')
-    expect(wrapper.find('[title="usage.accountBilled"]').text()).toBe('A $0.00')
+    expect(wrapper.find('[title="usage.accountBilled"]').text()).toBe('A ¥0.0')
     expect(wrapper.find('[title="usage.userBilled"]').exists()).toBe(false)
     wrapper.unmount()
   })
@@ -1725,8 +1719,8 @@ describe('AccountUsageCell', () => {
     await flushPromises()
     expect(wrapper.find('.animate-pulse').exists()).toBe(false)
     expect(wrapper.text()).toContain('100')
-    expect(wrapper.text()).toContain('A $2.00')
-    expect(wrapper.text()).toContain('U $3.00')
+    expect(wrapper.text()).toContain('A ¥2.0')
+    expect(wrapper.text()).toContain('U ¥3.0')
     expect(getUsage).not.toHaveBeenCalled()
     wrapper.unmount()
   })

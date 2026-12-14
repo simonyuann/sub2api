@@ -163,7 +163,7 @@ import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useClipboard } from '@/composables/useClipboard'
 import { formatDateTime } from '@/utils/format'
-const formatCurrency = (value: number) => `$${Number(value ?? 0).toFixed(8)}`
+const formatCurrency = (value: number) => `¥${Number(value ?? 0).toFixed(8)}`
 import { extractApiErrorMessage } from '@/utils/apiError'
 import type { AgentGroupRate, AgentUsageSettlement } from '@/api/user'
 

@@ -301,9 +301,9 @@
                     row.quota_used >= row.quota * 0.8 ? 'text-yellow-500' :
                     'text-gray-900 dark:text-white'
                   ]">
-                    <span class="key-usage-amount">${{ row.quota_used?.toFixed(2) || '0.00' }}</span>
+                    <span class="key-usage-amount">¥{{ row.quota_used?.toFixed(2) || '0.00' }}</span>
                     <span>/</span>
-                    <span class="key-usage-amount">${{ row.quota?.toFixed(2) }}</span>
+                    <span class="key-usage-amount">¥{{ row.quota?.toFixed(2) }}</span>
                   </div>
                 </div>
                 <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-gray-200 dark:bg-dark-600">
@@ -841,7 +841,7 @@
           <div class="space-y-4">
             <div>
               <div class="relative">
-                <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
+                <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">¥</span>
                 <input
                   v-model.number="formData.quota"
                   type="number"
@@ -907,7 +907,7 @@
             <div>
               <label class="input-label">{{ t('keys.rateLimit5h') }}</label>
               <div class="relative">
-                <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
+                <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">¥</span>
                 <input
                   v-model.number="formData.rate_limit_5h"
                   type="number"
@@ -953,7 +953,7 @@
             <div>
               <label class="input-label">{{ t('keys.rateLimit1d') }}</label>
               <div class="relative">
-                <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
+                <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">¥</span>
                 <input
                   v-model.number="formData.rate_limit_1d"
                   type="number"
@@ -999,7 +999,7 @@
             <div>
               <label class="input-label">{{ t('keys.rateLimit7d') }}</label>
               <div class="relative">
-                <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
+                <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">¥</span>
                 <input
                   v-model.number="formData.rate_limit_7d"
                   type="number"
@@ -1560,7 +1560,7 @@ const usageLoading = ref(false)
 const usageFailed = ref(false)
 const formatUsageCost = (keyID: number, field: 'today_actual_cost' | 'total_actual_cost') => {
   if (usageLoading.value || usageFailed.value) return '—'
-  return `$${(usageStats.value[keyID]?.[field] ?? 0).toFixed(4)}`
+  return `¥${(usageStats.value[keyID]?.[field] ?? 0).toFixed(4)}`
 }
 const onUsageDateRangeChange = (range: { startDate: string; endDate: string; preset: string | null }) => {
   if (!range.startDate || !range.endDate || range.startDate > range.endDate) {

@@ -3,7 +3,7 @@
     <div class="signal-stat-strip" :class="{ 'signal-stat-strip--simple': isSimple }">
       <div v-if="!isSimple" class="signal-metric signal-metric--balance">
         <p class="signal-label"><Icon name="dollar" size="sm" />{{ t('dashboard.balance') }}</p>
-        <p class="signal-value">${{ formatBalance(balance) }}</p>
+        <p class="signal-value">¥{{ formatBalance(balance) }}</p>
         <p class="signal-detail">{{ t('common.available') }}</p>
       </div>
       <div class="signal-metric signal-metric--cost">

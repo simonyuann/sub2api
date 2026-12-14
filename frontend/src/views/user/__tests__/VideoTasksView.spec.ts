@@ -34,7 +34,7 @@ describe('video task page', () => {
       await flushPromises()
       expect(wrapper.text()).toContain('Studio')
       expect(wrapper.text()).toContain(locale === 'en' ? 'Unknown' : '未知')
-      expect(wrapper.text()).not.toContain('$0')
+      expect(wrapper.text()).not.toContain('¥0')
       await wrapper.get('[data-testid="filter-model"]').setValue('another-model')
       await wrapper.get('form').trigger('submit'); await flushPromises()
       expect(vi.mocked(videoTasksAPI.list).mock.calls.at(-1)![0].model).toBe('another-model')

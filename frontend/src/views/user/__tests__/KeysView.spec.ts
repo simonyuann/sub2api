@@ -509,10 +509,10 @@ describe('user KeysView column settings', () => {
     expect(groupField.text()).toContain(group.name)
     expect(groupField.get('.key-group-hint').text()).toBe(multiple ? '2 groups' : 'Select group')
     const usage = wrapper.get('[data-field="usage"]').text().replace(/\s+/g, '')
-    expect(usage).toContain('Today:$1.2345')
-    expect(usage).toContain('Last30days:$31.5678')
-    expect(usage).toContain('Quota:$42.00/$100.00')
-    expect(wrapper.get('.key-quota-values').findAll('.key-usage-amount').map(amount => amount.text())).toEqual(['$42.00', '$100.00'])
+    expect(usage).toContain('Today:¥1.2345')
+    expect(usage).toContain('Last30days:¥31.5678')
+    expect(usage).toContain('Quota:¥42.00/¥100.00')
+    expect(wrapper.get('.key-quota-values').findAll('.key-usage-amount').map(amount => amount.text())).toEqual(['¥42.00', '¥100.00'])
     expect(getDashboardApiKeysUsage).toHaveBeenCalledWith([key.id], expect.objectContaining({ signal: expect.any(AbortSignal) }))
 
     await groupField.get('.key-group-control').trigger('click')
@@ -534,8 +534,8 @@ describe('user KeysView column settings', () => {
     setKeys({ ...createApiKey(), quota: 999999999999.99, quota_used: 888888888888.88 })
     const wrapper = await mountView(true)
     const quota = wrapper.get('[data-field="usage"] .key-quota-values')
-    expect(quota.findAll('.key-usage-amount').map(amount => amount.text())).toEqual(['$888888888888.88', '$999999999999.99'])
-    expect(quota.text().replace(/\s+/g, '')).toBe('$888888888888.88/$999999999999.99')
+    expect(quota.findAll('.key-usage-amount').map(amount => amount.text())).toEqual(['¥888888888888.88', '¥999999999999.99'])
+    expect(quota.text().replace(/\s+/g, '')).toBe('¥888888888888.88/¥999999999999.99')
     expect(quota.classes()).toContain('text-yellow-500')
   })
 
@@ -1161,7 +1161,7 @@ describe('user KeysView column settings', () => {
     picker.vm.$emit('change', { startDate: '2026-10-01', endDate: '2026-10-02', preset: null })
     await flushPromises()
     const oldSignal = getDashboardApiKeysUsage.mock.lastCall?.[1].signal as AbortSignal
-    expect(wrapper.text()).not.toContain('$30.0000')
+    expect(wrapper.text()).not.toContain('¥30.0000')
 
     getDashboardApiKeysUsage.mockResolvedValueOnce({ stats: {
       1: { api_key_id: 1, today_actual_cost: 1, total_actual_cost: 4.5 },
@@ -1173,14 +1173,14 @@ describe('user KeysView column settings', () => {
     old.resolve({ stats: { 1: { api_key_id: 1, today_actual_cost: 1, total_actual_cost: 999 } } })
     await flushPromises()
     const cells = wrapper.findAll('.key-usage-cell')
-    expect(cells[0].text().replace(/\s+/g, '')).toContain('Selectedperiod:$4.5000')
-    expect(cells[1].text().replace(/\s+/g, '')).toContain('Selectedperiod:$9.0000')
+    expect(cells[0].text().replace(/\s+/g, '')).toContain('Selectedperiod:¥4.5000')
+    expect(cells[1].text().replace(/\s+/g, '')).toContain('Selectedperiod:¥9.0000')
     expect(cells[0].text()).not.toContain('999')
 
     getDashboardApiKeysUsage.mockRejectedValueOnce(new Error('offline'))
     picker.vm.$emit('change', { startDate: '2026-10-10', endDate: '2026-10-11', preset: null })
     await flushPromises()
-    expect(wrapper.findAll('.key-usage-cell')[0].text()).not.toContain('$4.5000')
+    expect(wrapper.findAll('.key-usage-cell')[0].text()).not.toContain('¥4.5000')
     expect(wrapper.findAll('.key-usage-cell')[0].text()).toContain('—')
     expect(showError).toHaveBeenCalledWith('keys.failedToLoadUsage')
   })
@@ -1613,7 +1613,7 @@ describe('user KeysView column settings', () => {
       })
       await flushPromises()
       expect(wrapper.find('[data-test="usage-pending"]').exists()).toBe(false)
-      expect(wrapper.get('[data-test="usage"]').text()).toContain('¥12.3')
+      expect(wrapper.get('[data-test="usage"]').text()).toContain('¥12.2500')
     })
 
     it('stops showing usage placeholders when the usage request fails', async () => {

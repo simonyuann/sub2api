@@ -364,7 +364,7 @@
               data-testid="create-team-daily-limit-input"
             >
               <template #leading>
-                <span class="text-xs text-muted">$</span>
+                <span class="text-xs text-muted">¥</span>
               </template>
             </UInput>
           </UFormField>
@@ -379,7 +379,7 @@
               data-testid="create-team-monthly-limit-input"
             >
               <template #leading>
-                <span class="text-xs text-muted">$</span>
+                <span class="text-xs text-muted">¥</span>
               </template>
             </UInput>
           </UFormField>

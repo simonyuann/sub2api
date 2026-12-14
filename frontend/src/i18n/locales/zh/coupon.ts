@@ -24,7 +24,7 @@ export default {
   rules: '仅限本人余额充值，每单一张。支付成功核销，取消或超时释放；退款不自动返券。金额门槛按充值输入金额计算，手续费另计。',
   templateHint: '修改模板仅影响以后发出的券。满减填写金额；折扣填写减免百分比（95 折填 5）；加赠填写百分比。加赠券的最高减免金额不适用。',
   use: '去充值', select: '使用充值优惠券', none: '不使用优惠券', quoteLoading: '正在核算优惠…', quoteError: '无法核算优惠，请重试或取消选券',
-  discount: '充值优惠减免', couponBonus: '优惠券加赠（USD）', stackYes: '可叠加阶梯优惠', stackNo: '不叠加阶梯优惠',
+  discount: '充值优惠减免', couponBonus: '优惠券加赠（CNY）', stackYes: '可叠加阶梯优惠', stackNo: '不叠加阶梯优惠',
   search: '搜索用户邮箱、用户 ID 或券 ID', saved: '券模板已保存', invalidUsers: '请从匹配结果选择 1～100 个用户，每人 1～100 张，每批最多发放 1000 张',
   issuedAt: '发放时间', usedAt: '使用时间', status: '状态', user: '用户', total: '共 {count} 张', maxDiscountHint: '最高减免 {currency} {amount}',
   qqHelp: '优惠券自动发到用户的网站券包；模板在充值优惠券管理中创建。', costHint: '余额奖励预算和抽奖成本预估不包含优惠券；请在券模板中设置发放上限。',

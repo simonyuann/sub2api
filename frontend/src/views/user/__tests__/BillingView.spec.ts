@@ -39,10 +39,10 @@ async function open(path = '/billing') {
 describe('billing hub', () => {
   it('shares live account balance and mounts the existing orders or redemption page', async () => {
     const { wrapper, router } = await open()
-    expect(wrapper.get('[data-testid="billing-balance"]').text()).toBe('$25.50')
-    expect(wrapper.get('[data-testid="billing-frozen"]').text()).toBe('$4.00')
-    expect(wrapper.get('[data-testid="billing-total"]').text()).toBe('$29.50')
-    expect(wrapper.get('[data-testid="billing-today"]').text()).toBe('$1.2500')
+    expect(wrapper.get('[data-testid="billing-balance"]').text()).toBe('¥25.50')
+    expect(wrapper.get('[data-testid="billing-frozen"]').text()).toBe('¥4.00')
+    expect(wrapper.get('[data-testid="billing-total"]').text()).toBe('¥29.50')
+    expect(wrapper.get('[data-testid="billing-today"]').text()).toBe('¥1.2500')
     expect(summaryAPI.getDashboardStats).toHaveBeenCalledTimes(1)
     expect(wrapper.find('[data-testid="orders"]').exists()).toBe(true)
     await wrapper.get('[data-testid="billing-tab-redeem"]').trigger('click')
@@ -51,7 +51,7 @@ describe('billing hub', () => {
     expect(wrapper.find('[data-testid="redeem"]').exists()).toBe(true)
     auth.user.balance = 42
     await flushPromises()
-    expect(wrapper.get('[data-testid="billing-balance"]').text()).toBe('$42.00')
+    expect(wrapper.get('[data-testid="billing-balance"]').text()).toBe('¥42.00')
   })
   it('opens the redemption form from the billing redemption tab URL', async () => {
     const { wrapper } = await open('/billing?tab=redeem')
@@ -86,7 +86,7 @@ describe('billing hub', () => {
     state.refreshUser.mockRejectedValueOnce(new Error('offline'))
     const { wrapper } = await open()
     expect(wrapper.get('[role="alert"]').text()).toBe('billing.balanceError')
-    expect(wrapper.get('[data-testid="billing-balance"]').text()).toBe('$25.50')
+    expect(wrapper.get('[data-testid="billing-balance"]').text()).toBe('¥25.50')
     await wrapper.findAll('button').find(button => button.text() === 'common.refresh')!.trigger('click')
     await flushPromises()
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)

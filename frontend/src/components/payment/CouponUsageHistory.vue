@@ -23,7 +23,7 @@
           <td class="p-3">#{{ r.coupon_id }} {{ r.name }}</td><td v-if="admin" class="p-3">{{ r.user_email || '#' + r.user_id }}</td>
           <td class="p-3">#{{ r.order_id }}<p class="text-xs text-gray-500">{{ t('payment.status.' + r.order_status.toLowerCase(), r.order_status) }}</p></td>
           <td class="p-3" :class="r.status === 'conflict' ? 'text-amber-600' : ''">{{ t('coupon.' + r.status) }}</td>
-          <td class="p-3">{{ r.currency }} {{ r.discount_amount.toFixed(2) }}<p v-if="r.bonus_amount">+ USD {{ r.bonus_amount.toFixed(2) }}</p></td>
+          <td class="p-3">{{ r.currency }} {{ r.discount_amount.toFixed(2) }}<p v-if="r.bonus_amount">+ CNY {{ r.bonus_amount.toFixed(2) }}</p></td>
           <td class="whitespace-nowrap p-3">{{ r.used_at ? new Date(r.used_at).toLocaleString() : '—' }}<p class="text-xs text-gray-500">{{ new Date(r.created_at).toLocaleString() }}</p></td>
         </tr></tbody>
       </table>

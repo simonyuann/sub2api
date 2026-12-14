@@ -44,7 +44,7 @@
           <p class="mt-4 text-sm leading-6 text-amber-800 dark:text-amber-200">{{ t('payment.binancePay.amountNote') }}</p>
         </template>
         <dl class="my-5 space-y-2 text-sm">
-          <div class="flex justify-between gap-3"><dt>{{ t('payment.binancePay.credited') }}</dt><dd>USD {{ order.amount.toFixed(2) }}</dd></div>
+          <div class="flex justify-between gap-3"><dt>{{ t('payment.binancePay.credited') }}</dt><dd>CNY {{ order.amount.toFixed(2) }}</dd></div>
           <div class="flex justify-between gap-3"><dt>{{ t('payment.binancePay.expires') }}</dt><dd>{{ new Date(order.expires_at).toLocaleString() }}</dd></div>
         </dl>
         <details v-if="!complete" class="my-4 rounded-lg border border-gray-200 p-3 dark:border-dark-700">

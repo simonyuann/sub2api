@@ -2595,6 +2595,7 @@ func isDeepseekToolPricingPattern(pattern string) bool {
 // price on the synthetic model is the price of one call, page, second or character.
 func (s *BillingService) calculateDeepseekToolCost(ctx context.Context, resolver *ModelPricingResolver, apiKey *APIKey, usage DeepseekToolsUsage, multiplier float64) (*CostBreakdown, error) {
 	cost := &CostBreakdown{BillingMode: string(BillingModePerRequest)}
+	pricingAt := RequestPricingAtFromContext(ctx)
 	if usage.Units <= 0 {
 		// Generic per-request pricing defaults an unspecified request count to one.
 		return cost, nil
@@ -2627,12 +2628,13 @@ func (s *BillingService) calculateDeepseekToolCost(ctx context.Context, resolver
 			return s.CalculateCostUnified(CostInput{
 				Ctx: ctx, Model: model, GroupID: &group.ID, Group: group,
 				RequestCount: usage.Units, SizeTier: "deepseek_" + usage.Endpoint,
-				RateMultiplier: multiplier, Resolver: resolver, Resolved: resolved,
+				RateMultiplier: multiplier, PricingAt: pricingAt, Resolver: resolver, Resolved: resolved,
 			})
 		}
 	}
 	cost.TotalCost = unitPrice * float64(usage.Units)
 	cost.ActualCost = cost.TotalCost * math.Max(0, multiplier)
+	convertBillingCurrency(cost, pricingAt, ctx, usage.Model())
 	return cost, nil
 }
 

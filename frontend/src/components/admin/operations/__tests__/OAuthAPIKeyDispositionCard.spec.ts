@@ -68,6 +68,7 @@ it('keeps A dismissed, shares B dismissal, reloads B and leaves future C visible
  a.unmount(); b.unmount()
  const reloaded = createPinia(), c = card(reloaded); await flushPromises()
  expect(c.find('[data-testid="new-feature-badge"]').exists()).toBe(false)
+ expect(useNewFeatureNoticeStore(reloaded).isDismissed(41, id)).toBe(true)
  expect(useNewFeatureNoticeStore(reloaded).isDismissed(41, old)).toBe(true)
  const future = mount(NewFeatureBadge, { props: { noticeId: 'disposition-future-C', userId: 41 }, global: { plugins: [reloaded] } })
  expect(future.find('[data-testid="new-feature-badge"]').exists()).toBe(true)

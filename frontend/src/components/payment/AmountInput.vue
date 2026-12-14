@@ -35,7 +35,7 @@
             </span>
           </span>
           <span class="block">{{ amt }}</span>
-          <!-- 配置了优惠阶梯时，所有按钮都显示第二行，保持高度一致：赠金显示到账 USD，折扣显示折后实付 -->
+          <!-- 配置了优惠阶梯时，所有按钮都显示第二行，保持高度一致：赠金显示到账 CNY，折扣显示折后实付 -->
           <span
             v-if="showSecondLine"
             :class="[
@@ -86,7 +86,7 @@ const props = withDefaults(defineProps<{
   bonusTiers?: RechargeBonusTier[]
   /** 阶梯模式：bonus 赠金 / discount 折扣 */
   bonusMode?: RechargeBonusMode
-  /** 充值倍率（1 支付币种 = multiplier USD），用于计算到账金额 */
+  /** 充值倍率（1 支付币种 = multiplier CNY），用于计算到账金额 */
   multiplier?: number
   /** 支付币种（折扣模式第二行实付金额的币种与精度） */
   currency?: string
@@ -138,7 +138,7 @@ function secondLine(amt: number): string {
   if (props.bonusMode === 'discount') {
     return t('payment.rechargeBonus.payShort', { amount: formatPaymentAmount(quote.payBase, props.currency) })
   }
-  return t('payment.rechargeBonus.creditedShort', { amount: '$' + quote.credited.toFixed(2) })
+  return t('payment.rechargeBonus.creditedShort', { amount: '¥' + quote.credited.toFixed(2) })
 }
 
 const placeholderText = computed(() => {
