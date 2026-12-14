@@ -205,6 +205,7 @@ func (c *liveTestConcurrencyCache) AcquireLiveLease(
 	int64,
 	int,
 	int64,
+	int,
 	string,
 	bool,
 ) (bool, error) {
@@ -301,6 +302,7 @@ func TestFinalizeLiveCallIsIdempotentAndWritesZeroUsage(t *testing.T) {
 	log := usageRepo.logs[0]
 	usageRepo.mu.Unlock()
 	require.Equal(t, RequestTypeLive, log.RequestType)
+	require.Equal(t, PlatformOpenAI, log.Platform)
 	require.Equal(t, record.CallHash, log.RequestID)
 	require.NotEqual(t, record.CallID, log.RequestID)
 	require.NotNil(t, log.DurationMs)
@@ -314,6 +316,7 @@ func TestGetLiveCallForIdentityRejectsMismatchedCaller(t *testing.T) {
 	groupID := int64(44)
 	record := &LiveCallRecord{
 		CallID:     "call_identity",
+		AccountID:  17,
 		CallHash:   hashLiveCallID("call_identity"),
 		APIKeyID:   22,
 		UserID:     33,
@@ -326,6 +329,14 @@ func TestGetLiveCallForIdentityRejectsMismatchedCaller(t *testing.T) {
 
 	_, err := service.GetLiveCallForIdentity(context.Background(), record.CallID, LiveCallIdentity{
 		APIKeyID: 99,
+		UserID:   record.UserID,
+		GroupID:  &groupID,
+	})
+	require.ErrorIs(t, err, ErrLiveIdentityMismatch)
+
+	ctx := WithAPIKeyGroupConstraint(context.Background(), &APIKey{AllowedAccountIDs: []int64{18}})
+	_, err = service.GetLiveCallForIdentity(ctx, record.CallID, LiveCallIdentity{
+		APIKeyID: record.APIKeyID,
 		UserID:   record.UserID,
 		GroupID:  &groupID,
 	})

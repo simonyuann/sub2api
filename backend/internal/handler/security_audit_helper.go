@@ -2,7 +2,9 @@ package handler
 
 import (
 	"crypto/sha256"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
@@ -69,6 +71,11 @@ func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securitya
 	if c == nil || c.Request == nil {
 		return nil
 	}
+	prepareUpstreamAudit(c, reqLog, coordinator, legacy, apiKey, subject, protocol, model, body, stage)
+	if legacy != nil {
+		c.Set("content_moderation.user_version", legacy.CaptureModerationUserVersion(c.Request.Context(), subject.UserID))
+	}
+	defer requesttiming.Observe(c.Request.Context(), "security_audit")()
 	cacheCompletion := cachesSecurityAuditCompletion(stage)
 	if cacheCompletion {
 		if completed, exists := c.Get(securityAuditCompletedContextKey); exists && completed == true {
@@ -105,7 +112,7 @@ func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securitya
 		}
 		return &decision
 	}
-	request := buildSecurityAuditRequestFromLegacy(apiKey, legacyInput, body, stage)
+	request := buildSecurityAuditRequestFromLegacy(c, apiKey, legacyInput, body, stage)
 	request.AccountID = legacyInput.AccountID
 	request.SkipLegacy = deferredLegacy
 	if isSecurityAuditWebSocketStage(request.Stage) {
@@ -170,12 +177,18 @@ func securityAuditWSTurn(c *gin.Context) (int, bool) {
 	return turnNo, ok
 }
 
-func buildSecurityAuditRequestFromLegacy(apiKey *service.APIKey, legacy service.ContentModerationCheckInput, body []byte, stage string) securityaudit.Request {
+func buildSecurityAuditRequest(c *gin.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte, stage string) securityaudit.Request {
+	legacy := buildContentModerationInput(c, apiKey, subject, protocol, model, body)
+	return buildSecurityAuditRequestFromLegacy(c, apiKey, legacy, body, stage)
+}
+
+func buildSecurityAuditRequestFromLegacy(c *gin.Context, apiKey *service.APIKey, legacy service.ContentModerationCheckInput, body []byte, stage string) securityaudit.Request {
 	request := securityaudit.Request{
 		RequestID: legacy.RequestID, AccountID: legacy.AccountID, UserID: legacy.UserID, UserEmail: legacy.UserEmail,
 		APIKeyID: legacy.APIKeyID, APIKeyName: legacy.APIKeyName, GroupID: cloneSecurityAuditGroupID(legacy.GroupID),
 		GroupName: legacy.GroupName, Provider: legacy.Provider, Endpoint: legacy.Endpoint,
 		Protocol: legacy.Protocol, Model: legacy.Model, Body: body, Stage: strings.TrimSpace(stage),
+		NoBodyRetention: service.HasRecoveredContextPrivacy(c.Request.Context()),
 	}
 	if apiKey != nil && apiKey.User != nil {
 		request.Username = apiKey.User.Username
@@ -185,6 +198,39 @@ func buildSecurityAuditRequestFromLegacy(apiKey *service.APIKey, legacy service.
 	}
 	if request.Stage == "" {
 		request.Stage = "http"
+	}
+	if apiKey != nil && apiKey.User != nil && apiKey.User.IsAdmin() {
+		request.PenaltyContext.Exempt = true
+	}
+	identity := service.ResolveCyberSessionIdentity(request.APIKeyID, c, body)
+	if isSecurityAuditWebSocketStage(request.Stage) {
+		const bindingKey = "security_penalty.ws_session"
+		switch identity.Metadata.Status {
+		case service.OpenAIClientSessionIdentityResolved:
+			c.Set(bindingKey, identity.BlockKey)
+		case service.OpenAIClientSessionIdentityMissing:
+			// A frame may omit identity after an explicit earlier frame. Reuse
+			// only this authenticated connection's previously resolved hash.
+			if bound, ok := c.Get(bindingKey); ok {
+				if hash, ok := bound.(string); ok {
+					identity.BlockKey = hash
+				}
+			}
+		}
+	}
+	request.PenaltyContext = securityaudit.PenaltyRequestContext{Exempt: request.PenaltyContext.Exempt, SessionKey: identity.BlockKey, RequestID: request.RequestID, OriginalGroupID: cloneSecurityAuditGroupID(request.GroupID)}
+	if original, ok := c.Get("security_penalty.original_group_id"); ok {
+		if id, ok := original.(int64); ok {
+			request.PenaltyContext.OriginalGroupID = &id
+		}
+	}
+	if name, ok := c.Get("security_penalty.original_group_name"); ok {
+		if name, ok := name.(string); ok {
+			request.PenaltyContext.OriginalGroupName = name
+		}
+	}
+	if turn, ok := securityAuditWSTurn(c); ok {
+		request.PenaltyContext.RequestID += ":" + request.Stage + ":" + strconv.Itoa(turn)
 	}
 	return request
 }

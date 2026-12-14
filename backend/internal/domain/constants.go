@@ -12,8 +12,9 @@ const (
 
 // Role constants
 const (
-	RoleAdmin = "admin"
-	RoleUser  = "user"
+	RoleAdmin    = "admin"
+	RoleUser     = "user"
+	RoleObserver = "observer"
 )
 
 // Platform constants
@@ -37,11 +38,19 @@ const (
 	PlatformCommandCode = "command_code"
 	// PlatformCline 是 Cline API（多模型聚合，OpenAI 兼容 Chat Completions；按量积分计费，
 	// 另有 ClinePass 订阅）。
-	PlatformCline = "cline"
-	// PlatformOllamaCloud 是 Ollama Cloud 订阅制聚合上游（多协议 API Key 网关）。
-	PlatformOllamaCloud = "ollama_cloud"
+	PlatformCline   = "cline"
+	PlatformMistral = "mistral"
+	PlatformQwen    = "qwen"
+	PlatformMiMo    = "mimo"
+	PlatformDoubao  = "doubao"
+	PlatformHunyuan = "hunyuan"
+
 	PlatformComposite   = "composite"
+	PlatformOllamaCloud = "ollama_cloud"
 )
+
+// AccountPlatformGateway is an account-only identity, never a request or group platform.
+const AccountPlatformGateway = "gateway"
 
 // Account mode constants 区分国产供应商的「按量付费（余额）」与「Coding Plan」两种接入方式。
 // 存储于 credentials["account_mode"]，决定 base_url 预设与额度监控方式。
@@ -74,6 +83,7 @@ const (
 	AccountTypeSetupToken     = "setup-token"     // Setup Token类型账号（inference only scope）
 	AccountTypeAPIKey         = "apikey"          // API Key类型账号
 	AccountTypeUpstream       = "upstream"        // 上游透传类型账号（通过 Base URL + API Key 连接上游）
+	AccountTypeGateway        = "gateway"         // 跨平台 Sub2API / New API 网关账号（协议由请求目标决定）
 	AccountTypeBedrock        = "bedrock"         // AWS Bedrock 类型账号（通过 SigV4 签名或 API Key 连接 Bedrock，由 credentials.auth_mode 区分）
 	AccountTypeServiceAccount = "service_account" // Google Service Account 类型账号（用于 Vertex AI）
 )

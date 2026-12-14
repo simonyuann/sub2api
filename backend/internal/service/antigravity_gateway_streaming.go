@@ -2,6 +2,7 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 )
+
+var malformedFunctionCallBytes = []byte("MALFORMED_FUNCTION_CALL")
 
 type antigravityStreamResult struct {
 	usage            *ClaudeUsage
@@ -143,7 +146,6 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
-	scanner.Split(newBoundedSSESplit(s.settingService.cfg, maxLineSize, nil))
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 
@@ -154,16 +156,11 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 	// 独立 goroutine 读取上游，避免读取阻塞影响超时处理
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
-	queueBudget := newSSEQueueBudget(s.settingService.cfg)
 	sendEvent := func(ev scanEvent) bool {
-		if !queueBudget.acquire(len(ev.line), done) {
-			return false
-		}
 		select {
 		case events <- ev:
 			return true
 		case <-done:
-			queueBudget.release(len(ev.line))
 			return false
 		}
 	}
@@ -237,9 +234,6 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 	for {
 		select {
 		case ev, ok := <-events:
-			if ok {
-				queueBudget.release(len(ev.line))
-			}
 			if !ok {
 				return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: cw.Disconnected()}, nil
 			}
@@ -279,16 +273,18 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 				if u := extractGeminiUsage(inner); u != nil {
 					usage = u
 				}
-				var parsed map[string]any
-				if json.Unmarshal(inner, &parsed) == nil {
-					// Check for MALFORMED_FUNCTION_CALL
-					if candidates, ok := parsed["candidates"].([]any); ok && len(candidates) > 0 {
-						if cand, ok := candidates[0].(map[string]any); ok {
-							if fr, ok := cand["finishReason"].(string); ok && fr == "MALFORMED_FUNCTION_CALL" {
-								logger.LegacyPrintf("service.antigravity_gateway", "[Antigravity] MALFORMED_FUNCTION_CALL detected in forward stream")
-								if content, ok := cand["content"]; ok {
-									if b, err := json.Marshal(content); err == nil {
-										logger.LegacyPrintf("service.antigravity_gateway", "[Antigravity] Malformed content: %s", string(b))
+				if bytes.Contains(inner, malformedFunctionCallBytes) {
+					var parsed map[string]any
+					if json.Unmarshal(inner, &parsed) == nil {
+						// Check for MALFORMED_FUNCTION_CALL
+						if candidates, ok := parsed["candidates"].([]any); ok && len(candidates) > 0 {
+							if cand, ok := candidates[0].(map[string]any); ok {
+								if fr, ok := cand["finishReason"].(string); ok && fr == "MALFORMED_FUNCTION_CALL" {
+									logger.LegacyPrintf("service.antigravity_gateway", "[Antigravity] MALFORMED_FUNCTION_CALL detected in forward stream")
+									if content, ok := cand["content"]; ok {
+										if b, err := json.Marshal(content); err == nil {
+											logger.LegacyPrintf("service.antigravity_gateway", "[Antigravity] Malformed content: %s", string(b))
+										}
 									}
 								}
 							}
@@ -363,7 +359,6 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
-	scanner.Split(newBoundedSSESplit(s.settingService.cfg, maxLineSize, nil))
 
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
@@ -379,16 +374,11 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 	// 独立 goroutine 读取上游，避免读取阻塞影响超时处理
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
-	queueBudget := newSSEQueueBudget(s.settingService.cfg)
 	sendEvent := func(ev scanEvent) bool {
-		if !queueBudget.acquire(len(ev.line), done) {
-			return false
-		}
 		select {
 		case events <- ev:
 			return true
 		case <-done:
-			queueBudget.release(len(ev.line))
 			return false
 		}
 	}
@@ -428,9 +418,6 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 	for {
 		select {
 		case ev, ok := <-events:
-			if ok {
-				queueBudget.release(len(ev.line))
-			}
 			if !ok {
 				// 流结束，返回收集的响应
 				goto returnResponse
@@ -783,7 +770,6 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
-	scanner.Split(newBoundedSSESplit(s.settingService.cfg, maxLineSize, nil))
 
 	var firstTokenMs *int
 	var last map[string]any
@@ -799,16 +785,11 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 	// 独立 goroutine 读取上游，避免读取阻塞影响超时处理
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
-	queueBudget := newSSEQueueBudget(s.settingService.cfg)
 	sendEvent := func(ev scanEvent) bool {
-		if !queueBudget.acquire(len(ev.line), done) {
-			return false
-		}
 		select {
 		case events <- ev:
 			return true
 		case <-done:
-			queueBudget.release(len(ev.line))
 			return false
 		}
 	}
@@ -848,9 +829,6 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 	for {
 		select {
 		case ev, ok := <-events:
-			if ok {
-				queueBudget.release(len(ev.line))
-			}
 			if !ok {
 				// 流结束，转换并返回响应
 				goto returnResponse
@@ -1027,7 +1005,6 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
-	scanner.Split(newBoundedSSESplit(cfg, maxLineSize, nil))
 
 	// 辅助函数：转换 antigravity.ClaudeUsage 到 service.ClaudeUsage
 	convertUsage := func(agUsage *antigravity.ClaudeUsage) *ClaudeUsage {
@@ -1049,16 +1026,11 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 	// 独立 goroutine 读取上游，避免读取阻塞影响超时处理
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
-	queueBudget := newSSEQueueBudget(cfg)
 	sendEvent := func(ev scanEvent) bool {
-		if !queueBudget.acquire(len(ev.line), done) {
-			return false
-		}
 		select {
 		case events <- ev:
 			return true
 		case <-done:
-			queueBudget.release(len(ev.line))
 			return false
 		}
 	}
@@ -1131,9 +1103,6 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 	for {
 		select {
 		case ev, ok := <-events:
-			if ok {
-				queueBudget.release(len(ev.line))
-			}
 			if !ok {
 				// 上游完成，发送结束事件
 				finalEvents, agUsage := processor.Finish()
@@ -1221,7 +1190,7 @@ func (s *AntigravityGatewayService) extractImageInputSize(body []byte) string {
 }
 
 // isImageGenerationModel 判断模型是否为图片生成模型
-// 支持的模型：gemini-3.1-flash-image, gemini-3.1-flash-lite-image, gemini-3-pro-image, gemini-2.5-flash-image 等
+// 支持的模型：gemini-3.1-flash-image, gemini-3-pro-image, gemini-2.5-flash-image 等
 func isImageGenerationModel(model string) bool {
 	modelLower := strings.ToLower(model)
 	// 移除 models/ 前缀

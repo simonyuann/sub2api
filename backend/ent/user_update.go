@@ -10,6 +10,7 @@ import (
 
 	"entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqlgraph"
+	"entgo.io/ent/dialect/sql/sqljson"
 	"entgo.io/ent/schema/field"
 	"github.com/Wei-Shaw/sub2api/ent/announcementread"
 	"github.com/Wei-Shaw/sub2api/ent/apikey"
@@ -91,6 +92,18 @@ func (_u *UserUpdate) SetNillablePasswordHash(v *string) *UserUpdate {
 	if v != nil {
 		_u.SetPasswordHash(*v)
 	}
+	return _u
+}
+
+// SetObserverGroupIds sets the "observer_group_ids" field.
+func (_u *UserUpdate) SetObserverGroupIds(v []int64) *UserUpdate {
+	_u.mutation.SetObserverGroupIds(v)
+	return _u
+}
+
+// AppendObserverGroupIds appends value to the "observer_group_ids" field.
+func (_u *UserUpdate) AppendObserverGroupIds(v []int64) *UserUpdate {
+	_u.mutation.AppendObserverGroupIds(v)
 	return _u
 }
 
@@ -182,6 +195,33 @@ func (_u *UserUpdate) SetNillableStatus(v *string) *UserUpdate {
 	if v != nil {
 		_u.SetStatus(*v)
 	}
+	return _u
+}
+
+// SetSubsiteID sets the "subsite_id" field.
+func (_u *UserUpdate) SetSubsiteID(v int64) *UserUpdate {
+	_u.mutation.ResetSubsiteID()
+	_u.mutation.SetSubsiteID(v)
+	return _u
+}
+
+// SetNillableSubsiteID sets the "subsite_id" field if the given value is not nil.
+func (_u *UserUpdate) SetNillableSubsiteID(v *int64) *UserUpdate {
+	if v != nil {
+		_u.SetSubsiteID(*v)
+	}
+	return _u
+}
+
+// AddSubsiteID adds value to the "subsite_id" field.
+func (_u *UserUpdate) AddSubsiteID(v int64) *UserUpdate {
+	_u.mutation.AddSubsiteID(v)
+	return _u
+}
+
+// ClearSubsiteID clears the value of the "subsite_id" field.
+func (_u *UserUpdate) ClearSubsiteID() *UserUpdate {
+	_u.mutation.ClearSubsiteID()
 	return _u
 }
 
@@ -1023,6 +1063,14 @@ func (_u *UserUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if value, ok := _u.mutation.PasswordHash(); ok {
 		_spec.SetField(user.FieldPasswordHash, field.TypeString, value)
 	}
+	if value, ok := _u.mutation.ObserverGroupIds(); ok {
+		_spec.SetField(user.FieldObserverGroupIds, field.TypeJSON, value)
+	}
+	if value, ok := _u.mutation.AppendedObserverGroupIds(); ok {
+		_spec.AddModifier(func(u *sql.UpdateBuilder) {
+			sqljson.Append(u, user.FieldObserverGroupIds, value)
+		})
+	}
 	if value, ok := _u.mutation.Role(); ok {
 		_spec.SetField(user.FieldRole, field.TypeString, value)
 	}
@@ -1046,6 +1094,15 @@ func (_u *UserUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.Status(); ok {
 		_spec.SetField(user.FieldStatus, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.SubsiteID(); ok {
+		_spec.SetField(user.FieldSubsiteID, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedSubsiteID(); ok {
+		_spec.AddField(user.FieldSubsiteID, field.TypeInt64, value)
+	}
+	if _u.mutation.SubsiteIDCleared() {
+		_spec.ClearField(user.FieldSubsiteID, field.TypeInt64)
 	}
 	if value, ok := _u.mutation.Username(); ok {
 		_spec.SetField(user.FieldUsername, field.TypeString, value)
@@ -1787,6 +1844,18 @@ func (_u *UserUpdateOne) SetNillablePasswordHash(v *string) *UserUpdateOne {
 	return _u
 }
 
+// SetObserverGroupIds sets the "observer_group_ids" field.
+func (_u *UserUpdateOne) SetObserverGroupIds(v []int64) *UserUpdateOne {
+	_u.mutation.SetObserverGroupIds(v)
+	return _u
+}
+
+// AppendObserverGroupIds appends value to the "observer_group_ids" field.
+func (_u *UserUpdateOne) AppendObserverGroupIds(v []int64) *UserUpdateOne {
+	_u.mutation.AppendObserverGroupIds(v)
+	return _u
+}
+
 // SetRole sets the "role" field.
 func (_u *UserUpdateOne) SetRole(v string) *UserUpdateOne {
 	_u.mutation.SetRole(v)
@@ -1875,6 +1944,33 @@ func (_u *UserUpdateOne) SetNillableStatus(v *string) *UserUpdateOne {
 	if v != nil {
 		_u.SetStatus(*v)
 	}
+	return _u
+}
+
+// SetSubsiteID sets the "subsite_id" field.
+func (_u *UserUpdateOne) SetSubsiteID(v int64) *UserUpdateOne {
+	_u.mutation.ResetSubsiteID()
+	_u.mutation.SetSubsiteID(v)
+	return _u
+}
+
+// SetNillableSubsiteID sets the "subsite_id" field if the given value is not nil.
+func (_u *UserUpdateOne) SetNillableSubsiteID(v *int64) *UserUpdateOne {
+	if v != nil {
+		_u.SetSubsiteID(*v)
+	}
+	return _u
+}
+
+// AddSubsiteID adds value to the "subsite_id" field.
+func (_u *UserUpdateOne) AddSubsiteID(v int64) *UserUpdateOne {
+	_u.mutation.AddSubsiteID(v)
+	return _u
+}
+
+// ClearSubsiteID clears the value of the "subsite_id" field.
+func (_u *UserUpdateOne) ClearSubsiteID() *UserUpdateOne {
+	_u.mutation.ClearSubsiteID()
 	return _u
 }
 
@@ -2746,6 +2842,14 @@ func (_u *UserUpdateOne) sqlSave(ctx context.Context) (_node *User, err error) {
 	if value, ok := _u.mutation.PasswordHash(); ok {
 		_spec.SetField(user.FieldPasswordHash, field.TypeString, value)
 	}
+	if value, ok := _u.mutation.ObserverGroupIds(); ok {
+		_spec.SetField(user.FieldObserverGroupIds, field.TypeJSON, value)
+	}
+	if value, ok := _u.mutation.AppendedObserverGroupIds(); ok {
+		_spec.AddModifier(func(u *sql.UpdateBuilder) {
+			sqljson.Append(u, user.FieldObserverGroupIds, value)
+		})
+	}
 	if value, ok := _u.mutation.Role(); ok {
 		_spec.SetField(user.FieldRole, field.TypeString, value)
 	}
@@ -2769,6 +2873,15 @@ func (_u *UserUpdateOne) sqlSave(ctx context.Context) (_node *User, err error) {
 	}
 	if value, ok := _u.mutation.Status(); ok {
 		_spec.SetField(user.FieldStatus, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.SubsiteID(); ok {
+		_spec.SetField(user.FieldSubsiteID, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedSubsiteID(); ok {
+		_spec.AddField(user.FieldSubsiteID, field.TypeInt64, value)
+	}
+	if _u.mutation.SubsiteIDCleared() {
+		_spec.ClearField(user.FieldSubsiteID, field.TypeInt64)
 	}
 	if value, ok := _u.mutation.Username(); ok {
 		_spec.SetField(user.FieldUsername, field.TypeString, value)

@@ -98,14 +98,47 @@ func isClientCanceledTransportError(ctx context.Context, err error) bool {
 //
 // passthrough tags the Ops error event for the OpenAI passthrough forward path.
 func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Context, c *gin.Context, account *Account, err error, passthrough bool) error {
+	if errors.Is(err, ErrOAuthInitialProxyUnavailable) || errors.Is(err, ErrOAuthInitialProxyRouteConflict) {
+		if c != nil {
+			SetOpsLocalErrorType(c, "api_error", "OAUTH_PROXY_CONFIGURATION_ERROR")
+			writeResponsesError(c, http.StatusServiceUnavailable, "OAUTH_PROXY_CONFIGURATION_ERROR", err.Error())
+		}
+		return err
+	}
+	var fileErr *deepseekDestinationError
+	if errors.As(err, &fileErr) {
+		return writeDeepseekReferenceError(c, fileErr.error)
+	}
+	var phaseTimeout *openAIHTTPPhaseTimeout
+	if errors.As(err, &phaseTimeout) {
+		return handleOpenAIHTTPPhaseError(c, account, err)
+	}
+	// A peer reset can arrive after the POST was consumed but before headers.
+	// Absence of response headers is not evidence that replay is safe.
+	if resetErr, handled := handleOpenAIHTTP2PeerReset(c, account, "", err); handled {
+		return resetErr
+	}
+	if routeErr, ok := s.astraRouteFailover(ctx, account, err).(*UpstreamFailoverError); ok {
+		return routeErr
+	}
+	if IsOpenAITurnAdmissionError(err) || IsOpenAIRPMError(err) {
+		return err
+	}
+	if errors.Is(err, ErrCodexTicketResponseRejected) {
+		if c != nil && !c.Writer.Written() {
+			c.AbortWithStatusJSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "ticket_response_rejected", "message": err.Error()}})
+		}
+		return err // terminal: never convert an already-sent request into failover
+	}
 	if isClientCanceledTransportError(ctx, err) {
 		return err
 	}
 	safeErr := sanitizeUpstreamErrorMessage(err.Error())
 	setOpsUpstreamError(c, 0, safeErr, "")
+	proxyID, proxyName := runtimeProxyErrorAttribution(account, err)
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-		ProxyID:            opsUpstreamProxyID(account),
-		ProxyName:          opsUpstreamProxyName(account),
+		ProxyID:            proxyID,
+		ProxyName:          proxyName,
 		Platform:           account.Platform,
 		AccountID:          account.ID,
 		AccountName:        account.Name,
@@ -133,6 +166,10 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 		return err
 	}
 
+	failoverErr := &UpstreamFailoverError{
+		StatusCode:   http.StatusBadGateway,
+		ResponseBody: openAITransportFailoverBody,
+	}
 	switch classifyUpstreamTransportError(err) {
 	case upstreamTransportReachability:
 		// A pool-mode upstream (e.g. a self-hosted cluster restarting) is expected
@@ -144,12 +181,12 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 		}
 	case upstreamTransportProxyAuth:
 		s.tempUnscheduleOpenAITransportError(ctx, account, safeErr, openAITransportProxyAuthCooldown)
+	default:
+		if usesOpenAIOAuthRetryAffinity(account) {
+			failoverErr.preserveOpenAIOAuthBinding()
+		}
 	}
-
-	return &UpstreamFailoverError{
-		StatusCode:   http.StatusBadGateway,
-		ResponseBody: openAITransportFailoverBody,
-	}
+	return failoverErr
 }
 
 // tempUnscheduleOpenAITransportError marks an account temporarily unschedulable

@@ -21,9 +21,9 @@ func newSQLMock(t *testing.T) (*sql.DB, sqlmock.Sqlmock) {
 	return db, mock
 }
 
-func setUsageCleanupRollupTestTimezone(t *testing.T) {
+func setUsageCleanupRollupTestTimezone(t *testing.T) configuredTimezone {
 	t.Helper()
-	useGroupUsageRepositoryTestTimezone(t, "Asia/Shanghai")
+	return useGroupUsageRepositoryTestTimezone(t, "Asia/Shanghai")
 }
 
 func TestNewUsageCleanupRepository(t *testing.T) {
@@ -305,7 +305,7 @@ func TestUsageCleanupRepositoryMarkTaskSucceeded(t *testing.T) {
 	repo := &usageCleanupRepository{sql: db}
 
 	mock.ExpectExec("UPDATE usage_cleanup_tasks").
-		WithArgs(service.UsageCleanupStatusSucceeded, int64(12), int64(9)).
+		WithArgs(service.UsageCleanupStatusSucceeded, int64(12), int64(9), service.UsageCleanupStatusRunning).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err := repo.MarkTaskSucceeded(context.Background(), 9, 12)
@@ -318,7 +318,7 @@ func TestUsageCleanupRepositoryMarkTaskFailed(t *testing.T) {
 	repo := &usageCleanupRepository{sql: db}
 
 	mock.ExpectExec("UPDATE usage_cleanup_tasks").
-		WithArgs(service.UsageCleanupStatusFailed, int64(4), "boom", int64(2)).
+		WithArgs(service.UsageCleanupStatusFailed, int64(4), "boom", int64(2), service.UsageCleanupStatusRunning).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err := repo.MarkTaskFailed(context.Background(), 2, 4, "boom")
@@ -358,7 +358,7 @@ func TestUsageCleanupRepositoryUpdateTaskProgress(t *testing.T) {
 	repo := &usageCleanupRepository{sql: db}
 
 	mock.ExpectExec("UPDATE usage_cleanup_tasks").
-		WithArgs(int64(123), int64(8)).
+		WithArgs(int64(123), int64(8), service.UsageCleanupStatusRunning).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err := repo.UpdateTaskProgress(context.Background(), 8, 123)
@@ -403,9 +403,10 @@ func TestUsageCleanupRepositoryDeleteUsageLogsBatchMissingRange(t *testing.T) {
 }
 
 func TestUsageCleanupRepositoryDeleteUsageLogsBatch(t *testing.T) {
-	setUsageCleanupRollupTestTimezone(t)
+	tz := setUsageCleanupRollupTestTimezone(t)
 	db, mock := newSQLMock(t)
 	repo := &usageCleanupRepository{sql: db}
+	repo.configuredTimezone = tz
 
 	start := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	end := start.Add(24 * time.Hour)
@@ -431,9 +432,10 @@ func TestUsageCleanupRepositoryDeleteUsageLogsBatch(t *testing.T) {
 // 分组日桶失效由 usage_logs 的行级触发器完成，删除批次不显式锁定汇总状态行，
 // 因而不与 usage_logs 写入串行。
 func TestUsageCleanupRepositoryDeleteUsageLogsBatchDoesNotLockGroupRollupState(t *testing.T) {
-	setUsageCleanupRollupTestTimezone(t)
+	tz := setUsageCleanupRollupTestTimezone(t)
 	db, mock := newSQLMock(t)
 	repo := &usageCleanupRepository{sql: db}
+	repo.configuredTimezone = tz
 
 	start := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
 	end := start.Add(24 * time.Hour)

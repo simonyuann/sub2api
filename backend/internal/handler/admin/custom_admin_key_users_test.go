@@ -43,9 +43,6 @@ func TestScopedAdminUserResponsePreservesFullAdminResponses(t *testing.T) {
 	svc := &scopedUserResponseService{}
 	h := NewUserHandler(svc, nil, nil, nil, nil, nil, nil)
 	r := gin.New()
-	r.Use(func(c *gin.Context) {
-		c.Request = c.Request.WithContext(adminaccess.WithPrincipal(c.Request.Context(), &adminaccess.Principal{KeyID: "full", Policy: adminaccess.Policy{FullAccess: true}}))
-	})
 	r.GET("/users", h.List)
 	r.GET("/users/:id", h.GetByID)
 	for _, path := range []string{"/users", "/users?include_subscriptions=true", "/users/7"} {
@@ -85,7 +82,7 @@ func TestScopedAdminUserBalanceReplayRejectsDifferentCredential(t *testing.T) {
 				c.Next()
 			})
 			r.POST("/users/:id/balance", h.UpdateBalance)
-			for i, scoped := range []bool{scopedFirst, !scopedFirst, true} {
+			for i, scoped := range []bool{scopedFirst, !scopedFirst, scopedFirst} {
 				req := httptest.NewRequest("POST", "/users/7/balance", strings.NewReader(`{"balance":1,"operation":"add"}`))
 				req.Header.Set("Content-Type", "application/json")
 				req.Header.Set("Idempotency-Key", "same-operation")
@@ -98,6 +95,7 @@ func TestScopedAdminUserBalanceReplayRejectsDifferentCredential(t *testing.T) {
 					require.Equal(t, 409, w.Code, w.Body.String())
 					require.NotContains(t, w.Body.String(), "内部备注")
 					require.NotContains(t, w.Body.String(), "内部密钥")
+					require.Empty(t, w.Header().Get("X-Idempotency-Replayed"))
 					continue
 				}
 				require.Equal(t, 200, w.Code, w.Body.String())

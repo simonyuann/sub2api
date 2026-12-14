@@ -287,8 +287,12 @@ func applyAccountStatsCost(
 	totalCost float64,
 	pricingAt time.Time,
 	longContextPricingEnabled bool,
-	upstreamPriceFactor float64,
+	upstreamPriceFactors ...float64,
 ) {
+	upstreamPriceFactor := 1.0
+	if len(upstreamPriceFactors) > 0 {
+		upstreamPriceFactor = upstreamPriceFactors[0]
+	}
 	model := upstreamModel
 	if model == "" {
 		model = requestedModel
@@ -301,6 +305,11 @@ func applyAccountStatsCost(
 	reasoningEffort := ""
 	if usageLog != nil && usageLog.ServiceTier != nil {
 		serviceTier = *usageLog.ServiceTier
+	}
+	// Use the same pre-discount Standard quote as the customer calculation.
+	// Custom account pricing still takes precedence in resolveAccountStatsCost.
+	if details := usageLog.CustomerCostDetails; details != nil && (details.FreeFast || details.FreeUltrafast) {
+		serviceTier = ""
 	}
 	if usageLog != nil && usageLog.ReasoningEffort != nil {
 		reasoningEffort = *usageLog.ReasoningEffort

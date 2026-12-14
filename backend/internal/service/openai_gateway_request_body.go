@@ -6,18 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"net/http"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
-	"github.com/MoeForge/moego/ojson"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -60,6 +59,12 @@ func buildOpenAIResponsesURL(base string) string {
 // buildOpenAIResponsesURLForPlatform 组装 Responses 端点（平台感知）。
 // 供应商 profile 声明了 ResponsesPath 时按其拼接（如 DeepSeek 为无 /v1 前缀的
 // /responses）；其余平台维持 /v1/responses。
+//
+// 第三方 DeepSeek 兼容上游（聚合站/自建 relay）不统一：有的与官方一样在根路径
+// 提供 /responses，有的只提供 /v1/responses。因此在 base_url 上显式带上版本号
+// 是唯一可靠的配置方式：base 以 /v1 结尾时 buildOpenAIEndpointURL 不再追加
+// /v1，直接得到 /v1/responses；base 写成 .../responses 时也不再追加路径。
+// 多协议账号用 credentials.api_base_urls.responses 指定该地址即可。
 func buildOpenAIResponsesURLForPlatform(platform string, base string) string {
 	if profile := LookupProviderProfile(platform); profile != nil && profile.ResponsesPath != "" {
 		return buildOpenAIEndpointURL(base, profile.ResponsesPath)
@@ -67,9 +72,12 @@ func buildOpenAIResponsesURLForPlatform(platform string, base string) string {
 	return buildOpenAIResponsesURL(base)
 }
 
-func shouldPreserveOpenAIResponsesNoneReasoningEffort(account *Account) bool {
+func shouldPreserveOpenAIResponsesNoneReasoningEffort(account *Account, model string) bool {
 	if account == nil {
 		return false
+	}
+	if account.Platform == PlatformMistral || (account.Platform == PlatformQwen && qwenEffortModel(account.GetMappedModel(model))) {
+		return true
 	}
 	if account.IsOpenAIPassthroughEnabled() {
 		return true
@@ -111,7 +119,7 @@ func isOpenAIRequestBodyJSONValidated(c *gin.Context) bool {
 // non-reasoning model. Treat that catalog-only "none" value as omission for
 // compatible upstreams, while preserving official OpenAI request semantics.
 func filterOpenAIResponsesNoneReasoningEffortForAccount(account *Account, body []byte) ([]byte, error) {
-	if len(body) == 0 || shouldPreserveOpenAIResponsesNoneReasoningEffort(account) {
+	if len(body) == 0 || shouldPreserveOpenAIResponsesNoneReasoningEffort(account, gjson.GetBytes(body, "model").Str) {
 		return body, nil
 	}
 	mayEscape := JSONMayEscapePlainASCII(body)
@@ -194,7 +202,8 @@ func gjsonObjectHasMembers(value gjson.Result) bool {
 }
 
 func deleteOpenAIResponsesNoneReasoningEffortFromObject(account *Account, body map[string]any) {
-	if body == nil || shouldPreserveOpenAIResponsesNoneReasoningEffort(account) {
+	model, _ := body["model"].(string)
+	if body == nil || shouldPreserveOpenAIResponsesNoneReasoningEffort(account, model) {
 		return
 	}
 	if effort, ok := body["reasoning_effort"].(string); ok && strings.EqualFold(strings.TrimSpace(effort), "none") {
@@ -230,11 +239,11 @@ func deleteOpenAIResponsesNoneReasoningEffortFromObject(account *Account, body m
 // 判定用 Type != gjson.Null 而非 Exists()：gjson 对 JSON null 也返回
 // Exists()==true（Raw 非空），而 conversation: null 语义上与「省略该字段」等价
 // （很多客户端会把可选字段序列化成 null），必须按无会话依赖正常出站。
-func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) ([]byte, error) {
+func normalizeDeepSeekResponsesRequestBodyChecked(account *Account, body []byte) ([]byte, error) {
 	if account == nil {
 		return body, nil
 	}
-	applyStateless := account.UsesNativeCNResponses()
+	applyStateless := account.UsesNativeCNResponses() && !account.QwenSessionCacheEnabled()
 	applyImages := shouldAliasDeepSeekResponsesInputImages(account)
 	if !applyStateless && !applyImages {
 		return body, nil
@@ -265,13 +274,13 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) ([]byt
 	}
 
 	changed := false
-	if liftedInput, lifted := apicompat.LiftResponsesToolOutputMedia(input); lifted {
+	if liftedInput, lifted := apicompat.LiftResponsesToolOutputMediaForTarget(input, supportsDeepSeekFileIDs(account)); lifted {
 		requestBody["input"] = liftedInput
 		input = liftedInput
 		changed = true
 	}
 	if applyImages {
-		if aliased, aliasedChanged := aliasDeepSeekResponsesInputImages(input); aliasedChanged {
+		if aliased, aliasedChanged := aliasDeepSeekResponsesInputImages(input, deepSeekResponsesImageField(account)); aliasedChanged {
 			requestBody["input"] = aliased
 			changed = true
 		}
@@ -315,14 +324,26 @@ func respondOpenAIStatelessFieldError(c *gin.Context, statelessErr *openAIRespon
 	writeServiceLocalInvalidRequestResponse(c, statelessErr.Error())
 }
 
+// DeepSeekResponsesImageFieldCredential selects a wire schema, not a retry.
+// The default uses the current image_url schema. Legacy url-required providers
+// can opt in to url; the adapter never sends both or probes with a paid replay.
+const DeepSeekResponsesImageFieldCredential = "deepseek_responses_image_field"
+
+func deepSeekResponsesImageField(account *Account) string {
+	if account != nil && strings.EqualFold(strings.TrimSpace(account.GetCredential(DeepSeekResponsesImageFieldCredential)), "url") {
+		return "url"
+	}
+	return "image_url"
+}
+
 func shouldAliasDeepSeekResponsesInputImages(account *Account) bool {
-	return targetsDeepSeekAPIHost(account)
+	return account != nil && (account.Platform == PlatformDeepseek || isDeepSeekAPIHost(account.GetOpenAIBaseURL()))
 }
 
 // aliasDeepSeekResponsesInputImages 把图片 part 改写成 DeepSeek 官方形状：
-// type=input_image，同时只保留字符串字段 image_url。仅有 file_id、没有可用
+// type=input_image，只保留明确协议分支选择的 URL 字段。仅有 file_id、没有可用
 // URL 的 part 原样保留。
-func aliasDeepSeekResponsesInputImages(input any) (any, bool) {
+func aliasDeepSeekResponsesInputImages(input any, imageField string) (any, bool) {
 	items, ok := asDeepSeekResponsesSlice(input)
 	if !ok {
 		return input, false
@@ -333,7 +354,7 @@ func aliasDeepSeekResponsesInputImages(input any) (any, bool) {
 		if !ok {
 			continue
 		}
-		if aliasDeepSeekResponsesInputItem(item) {
+		if aliasDeepSeekResponsesInputItem(item, imageField) {
 			items[i] = item
 			changed = true
 		}
@@ -344,16 +365,16 @@ func aliasDeepSeekResponsesInputImages(input any) (any, bool) {
 	return items, true
 }
 
-func aliasDeepSeekResponsesInputItem(item map[string]any) bool {
-	changed := aliasDeepSeekResponsesImagePart(item)
+func aliasDeepSeekResponsesInputItem(item map[string]any, imageField string) bool {
+	changed := aliasDeepSeekResponsesImagePart(item, imageField)
 	if content, exists := item["content"]; exists {
-		if rewritten, did := aliasDeepSeekResponsesContent(content); did {
+		if rewritten, did := aliasDeepSeekResponsesContent(content, imageField); did {
 			item["content"] = rewritten
 			changed = true
 		}
 	}
 	if output, exists := item["output"]; exists {
-		if rewritten, did := aliasDeepSeekResponsesContent(output); did {
+		if rewritten, did := aliasDeepSeekResponsesContent(output, imageField); did {
 			item["output"] = rewritten
 			changed = true
 		}
@@ -361,7 +382,7 @@ func aliasDeepSeekResponsesInputItem(item map[string]any) bool {
 	return changed
 }
 
-func aliasDeepSeekResponsesContent(content any) (any, bool) {
+func aliasDeepSeekResponsesContent(content any, imageField string) (any, bool) {
 	parts, ok := asDeepSeekResponsesSlice(content)
 	if !ok {
 		return content, false
@@ -372,7 +393,7 @@ func aliasDeepSeekResponsesContent(content any) (any, bool) {
 		if !ok {
 			continue
 		}
-		if aliasDeepSeekResponsesImagePart(part) {
+		if aliasDeepSeekResponsesImagePart(part, imageField) {
 			parts[i] = part
 			changed = true
 		}
@@ -383,7 +404,7 @@ func aliasDeepSeekResponsesContent(content any) (any, bool) {
 	return parts, true
 }
 
-func aliasDeepSeekResponsesImagePart(part map[string]any) bool {
+func aliasDeepSeekResponsesImagePart(part map[string]any, imageField string) bool {
 	partType := strings.TrimSpace(stringValue(part["type"]))
 	switch partType {
 	case "input_image", "image_url", "image":
@@ -399,13 +420,19 @@ func aliasDeepSeekResponsesImagePart(part map[string]any) bool {
 		part["type"] = "input_image"
 		changed = true
 	}
-	if current, ok := part["image_url"].(string); !ok || strings.TrimSpace(current) != imageURL {
-		part["image_url"] = imageURL
+	if current, ok := part[imageField].(string); !ok || strings.TrimSpace(current) != imageURL {
+		part[imageField] = imageURL
 		changed = true
 	}
-	if _, exists := part["url"]; exists {
-		delete(part, "url")
-		changed = true
+	// Exactly one URL field crosses the adapter boundary. Converted source/image
+	// aliases also contain the bitmap and must not duplicate the selected payload.
+	for _, key := range []string{"url", "image_url", "image", "source"} {
+		if key != imageField {
+			if _, exists := part[key]; exists {
+				delete(part, key)
+				changed = true
+			}
+		}
 	}
 	return changed
 }
@@ -784,6 +811,11 @@ func openAIRequestBodyHasTools(body []byte) bool {
 	if gjsonArrayHasElements(root.Get("tools")) {
 		return true
 	}
+	return openAIRequestBodyHasAdditionalTools(body)
+}
+
+func openAIRequestBodyHasAdditionalTools(body []byte) bool {
+	root := parseRawJSONView(body)
 	if !bytes.Contains(body, []byte("additional_tools")) && !JSONMayEscapePlainASCII(body) {
 		return false
 	}
@@ -817,8 +849,8 @@ func gjsonArrayHasElements(value gjson.Result) bool {
 }
 
 // normalizeOpenAIResponsesReasoningContentReplay removes non-portable
-// reasoning.content arrays before history is sent to a real OpenAI Responses
-// endpoint. Compatible providers may return visible reasoning blocks there,
+// reasoning.content arrays and output-only reasoning.status before history
+// is sent to a real OpenAI Responses endpoint. Compatible providers may return visible reasoning blocks there,
 // while OpenAI accepts only an empty array when the item is replayed.
 //
 // Keep the reasoning item and its portable fields (summary, encrypted_content,
@@ -847,7 +879,7 @@ func normalizeOpenAIResponsesReasoningContentReplayWithInput(body []byte, input 
 			return true
 		}
 		content := item.Get("content")
-		if content.IsArray() && gjsonArrayHasElements(content) {
+		if item.Get("status").Exists() || (content.IsArray() && gjsonArrayHasElements(content)) {
 			needsNormalization = true
 			return false
 		}
@@ -870,6 +902,12 @@ func normalizeOpenAIResponsesReasoningContentReplayWithInput(body []byte, input 
 		item, ok := rawItem.(map[string]any)
 		if !ok || strings.TrimSpace(firstNonEmptyString(item["type"])) != "reasoning" {
 			continue
+		}
+		// Response output metadata is rejected when replayed as reasoning input.
+		// Restrict this to the item itself; message/tool/nested status is meaningful.
+		if _, exists := item["status"]; exists {
+			delete(item, "status")
+			changed = true
 		}
 		content, ok := item["content"].([]any)
 		if !ok || len(content) == 0 {
@@ -1465,177 +1503,14 @@ func (v *openAIRequestView) DisablePatches() {
 	v.patches = nil
 }
 
-// MovePatchesTo replays pending raw patches onto reqBody, decoded from the same
-// unpatched body, when they cannot be applied as raw edits. Later edits must go
-// to reqBody directly, so patching is disabled afterwards.
-func (v *openAIRequestView) MovePatchesTo(reqBody map[string]any) {
-	if v == nil {
-		return
-	}
-	for _, patch := range v.patches {
-		if patch.delete {
-			deleteOpenAIRequestMapPath(reqBody, patch.path)
-		} else {
-			setOpenAIRequestMapPath(reqBody, patch.path, patch.value)
-		}
-	}
-	v.DisablePatches()
-}
-
 func (v openAIRequestView) HasPatches() bool {
 	return !v.patchesDisabled && len(v.patches) > 0
 }
 
-func (v openAIRequestView) ApplyPatches(ctx context.Context) ([]byte, error) {
+func (v openAIRequestView) ApplyPatches() ([]byte, error) {
 	if v.patchesDisabled || len(v.patches) == 0 {
 		return nil, errors.New("openai request patches disabled")
 	}
-	// Every strategy materializes one full output. Reserve the input size before
-	// editing so an exhausted budget rejects without wasted work, then settle the
-	// reservation to the exact output length.
-	reserved := int64(len(v.body))
-	if err := httputil.ReserveRequestBodyMemory(ctx, reserved); err != nil {
-		return nil, err
-	}
-	out, err := v.materializePatches()
-	if err != nil {
-		httputil.ReleaseRequestBodyMemory(ctx, reserved)
-		return nil, err
-	}
-	if extra := int64(len(out)) - reserved; extra > 0 {
-		if err := httputil.ReserveRequestBodyMemory(ctx, extra); err != nil {
-			httputil.ReleaseRequestBodyMemory(ctx, reserved)
-			return nil, err
-		}
-	} else {
-		httputil.ReleaseRequestBodyMemory(ctx, -extra)
-	}
-	return out, nil
-}
-
-func (v openAIRequestView) materializePatches() ([]byte, error) {
-	// A single edit already needs only one output buffer. Keep sjson's exact
-	// behavior for it and for inputs outside ojson's compatibility contract.
-	if len(v.patches) == 1 || !v.canBatchPatches() {
-		return v.applyPatchesSequential()
-	}
-
-	// Doc borrows the immutable request body only within this call. Materialize
-	// once into owned storage; neither Doc nor its borrowed results escape.
-	doc := ojson.NewDoc(v.body)
-	for _, patch := range v.patches {
-		var err error
-		if patch.delete {
-			err = doc.Delete(patch.path)
-		} else {
-			err = doc.Set(patch.path, patch.value)
-		}
-		if err != nil {
-			// Doc rejects some edits sjson accepts (e.g. a key under an array).
-			// Only scalar values reach here, so retrying runs no marshaler twice.
-			return v.applyPatchesSequential()
-		}
-	}
-	return doc.Bytes(), nil
-}
-
-func (v openAIRequestView) canBatchPatches() bool {
-	// Doc indexes members of containers traversed by edits. Bound that scratch
-	// metadata independently of body size; a large opaque input is fine, but a
-	// dense object must not amplify memory before the output reservation.
-	const maxBatchPatches = 16
-	if len(v.patches) > maxBatchPatches {
-		return false
-	}
-	for _, patch := range v.patches {
-		if !patch.delete {
-			switch patch.value.(type) {
-			case nil, bool, string, json.Number, int, int8, int16, int32, int64,
-				uint, uint8, uint16, uint32, uint64, float32, float64:
-			default:
-				// Container/custom values could introduce an unbounded object
-				// for a later child edit, or run a marshaler twice on fallback.
-				return false
-			}
-		}
-		if !isOpenAIBatchPatchPath(patch.path) {
-			return false
-		}
-	}
-	for _, ancestor := range v.patches {
-		for _, patch := range v.patches {
-			// An ancestor edit can replace the checked object or expose a second
-			// duplicate key. Keep those batches on the existing path.
-			if len(patch.path) > len(ancestor.path) && patch.path[len(ancestor.path)] == '.' &&
-				strings.HasPrefix(patch.path, ancestor.path) {
-				return false
-			}
-		}
-	}
-	body := bytes.TrimSpace(v.body)
-	if len(body) == 0 || body[0] != '{' {
-		return false
-	}
-	// Borrow the body rather than copying it into a string. The scans below do
-	// not retain results or materialize member maps.
-	root := ojson.Parse(openAIWSPayloadStringView(body))
-	for _, patch := range v.patches {
-		for i := 0; i < len(patch.path); i++ {
-			if patch.path[i] != '.' {
-				continue
-			}
-			parent := root.Get(patch.path[:i])
-			// sjson edits inside string parents differently. Inspect only the
-			// original raw input: Doc.Get can copy an already edited container.
-			if parent.Type == ojson.String || !openAIRequestPatchObjectIsSmall(parent) {
-				return false
-			}
-		}
-	}
-	// Reject unsuitable shapes before paying for full validation. Only a valid
-	// document reaches Doc; both borrowed readers tolerate malformed input.
-	return openAIRequestPatchObjectIsSmall(root) && ojson.ValidBytes(body)
-}
-
-// isOpenAIBatchPatchPath narrows isSimpleOpenAIRequestPatchPath to what ojson
-// and sjson address identically. Production paths are host-owned identifiers;
-// queries, array indices, modifiers and non-ASCII keys retain sjson semantics.
-func isOpenAIBatchPatchPath(path string) bool {
-	start := true
-	depth := 1
-	for i := 0; i < len(path); i++ {
-		c := path[i]
-		if c == '.' && !start {
-			depth++
-			if depth > 4 {
-				return false
-			}
-			start = true
-			continue
-		}
-		if c != '_' && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') &&
-			(start || c < '0' || c > '9') {
-			return false
-		}
-		start = false
-	}
-	return !start
-}
-
-func openAIRequestPatchObjectIsSmall(value ojson.Result) bool {
-	const maxMembers = 64
-	if !value.IsObject() {
-		return true
-	}
-	members := 0
-	value.ForEach(func(_, _ ojson.Result) bool {
-		members++
-		return members <= maxMembers
-	})
-	return members <= maxMembers
-}
-
-func (v openAIRequestView) applyPatchesSequential() ([]byte, error) {
 	body := v.body
 	for _, patch := range v.patches {
 		var err error
@@ -1806,8 +1681,19 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, 
 	return replaceOpenAIRawInput(normalized, input, items), true, nil
 }
 
+func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
+	if openai.GPT63ModelID(model) == "" {
+		return body, nil
+	}
+	if err := validateGPT61RawEffort(body, model); err != nil {
+		return body, err
+	}
+	normalized, _, err := normalizeGPT6ResponsesSampling(body, model)
+	return normalized, err
+}
+
 func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, error) {
-	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
+	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
 		return body, false, nil
 	}
 	out := body
@@ -1908,7 +1794,16 @@ func normalizeOpenAIResponsesWebSocketCompatibilityBody(body []byte, account *Ac
 }
 
 func normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(cfg *config.Config, body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
-	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite})
+	original := body
+	if gjson.GetBytes(body, "type").Str == "session.update" {
+		filtered := filterDeepSeekFrameEnvelope(body, account, "session")
+		return filtered, !bytes.Equal(body, filtered), nil
+	}
+	body = filterDeepSeekEnvelope(body, account, "response", false)
+	body = filterDeepSeekRequestObject(body, account, false)
+	protected := cfg != nil && !openAILegacyCompatibilityEnabled(cfg) && cfg.Gateway.DisableEncryptedAgentOwnerBinding && len(openAIAgentRecoveryItemDigests(body)) > 0
+	next, changed, err := normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite, PreserveInput: protected})
+	return next, changed || !bytes.Equal(original, body), err
 }
 
 type openAIResponsesCompatibilityOptions struct {
@@ -1917,6 +1812,9 @@ type openAIResponsesCompatibilityOptions struct {
 	// Compact marks the /responses/compact wire shape, which is left as-is
 	// by request-shape compatibility rewrites such as web_search history.
 	Compact bool
+	// The pre-builder metadata stage already prepared this complete history.
+	// Never drop readable reasoning or whole items in ordinary opt-out mode.
+	PreserveInput bool
 }
 
 func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *Account, opts openAIResponsesCompatibilityOptions) ([]byte, bool, error) {
@@ -1939,11 +1837,13 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			changed = true
 		}
 	}
-	if next, normalizedReasoningContent, err := normalizeOpenAIResponsesReasoningContentReplay(normalized); err != nil {
-		return body, false, err
-	} else if normalizedReasoningContent {
-		normalized = next
-		changed = true
+	if !opts.PreserveInput {
+		if next, normalizedReasoningContent, err := normalizeOpenAIResponsesReasoningContentReplay(normalized); err != nil {
+			return body, false, err
+		} else if normalizedReasoningContent {
+			normalized = next
+			changed = true
+		}
 	}
 	if account.IsOpenAIApiKey() {
 		if next, normalizedParallel, err := normalizeOpenAIParallelToolCallsWithoutTools(normalized, responsesLite); err != nil {
@@ -1952,11 +1852,13 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			normalized = next
 			changed = true
 		}
-		if next, normalizedReasoning, err := normalizeOpenAIAPIKeyStoreFalseReasoningReplay(normalized, false); err != nil {
-			return body, false, err
-		} else if normalizedReasoning {
-			normalized = next
-			changed = true
+		if !opts.PreserveInput {
+			if next, normalizedReasoning, err := normalizeOpenAIAPIKeyStoreFalseReasoningReplay(normalized, false); err != nil {
+				return body, false, err
+			} else if normalizedReasoning {
+				normalized = next
+				changed = true
+			}
 		}
 	}
 	if sanitized, idsChanged, err := sanitizeOpenAIResponsesInputItemIDs(normalized); err != nil {
@@ -2001,7 +1903,7 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 		}
 	}
 	needsOrphanCleanup := account != nil && account.IsOpenAIOAuthLike() &&
-		openAIResponsesInputMayNeedOrphanCleanup(normalized)
+		gjson.Get(openAIWSPayloadStringView(normalized), "input").IsArray() && openAIResponsesInputMayNeedOrphanCleanup(normalized)
 	if needsOrphanCleanup || openAIResponsesInputMayNeedTruncation(normalized) {
 		var reqBody map[string]any
 		if err := decodeOpenAIJSONUseNumber(normalized, &reqBody); err != nil {
@@ -2037,7 +1939,7 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 	}
 	if openAIRequestBodyImageGenerationToolNeedsNormalization(normalized) {
 		var reqBody map[string]any
-		if err := json.Unmarshal(normalized, &reqBody); err != nil {
+		if err := decodeOpenAIJSONUseNumber(normalized, &reqBody); err != nil {
 			return body, false, fmt.Errorf("normalize websocket image tool body: %w", err)
 		}
 		if normalizeOpenAIResponsesImageGenerationTools(reqBody) {
@@ -2105,6 +2007,7 @@ func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, boo
 		changed = true
 	}
 
+	// Inspect the input in place so an already-normalized history array is never copied here.
 	if inputResult := parseRawJSONView(normalized).Get("input"); inputResult.Exists() {
 		switch {
 		case inputResult.Type == gjson.String:
@@ -2170,6 +2073,24 @@ func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, boo
 	}
 
 	return normalized, changed, nil
+}
+
+func detectOpenAIPassthroughInstructionsRejectReason(reqModel string, body []byte) string {
+	if !isOpenAICodexModel(reqModel) {
+		return ""
+	}
+
+	instructions := gjson.GetBytes(body, "instructions")
+	if !instructions.Exists() {
+		return ""
+	}
+	if instructions.Type != gjson.String {
+		return "instructions_not_string"
+	}
+	if strings.TrimSpace(instructions.String()) == "" {
+		return "instructions_empty"
+	}
+	return ""
 }
 
 func isOpenAICodexModel(model string) bool {
@@ -2622,54 +2543,6 @@ func openAIFastPolicySettingsFromContext(ctx context.Context) *OpenAIFastPolicyS
 	return nil
 }
 
-// openAIModelSupportsUltrafast reports whether OpenAI offers the Ultrafast
-// service tier for the model. It is the single
-// source for both the group-forced tier gate and the Ultrafast billing
-// multiplier, so a model can never be forced onto Ultrafast yet billed below it.
-func openAIModelSupportsUltrafast(model string) bool {
-	normalized := normalizeKnownOpenAICodexModel(model)
-	return isOpenAIGPT6AstraModel(normalized) || normalized == "gpt-6.1-sol" || normalized == "gpt-6.2-sol" || normalized == "gpt-6.2-astra"
-}
-
-// openAIGroupForcedServiceTier returns the service_tier that the trusted request
-// Group forces onto an OpenAI-account request for the given upstream model, or
-// "" when the group forces nothing and the client's value is kept.
-//
-// The two group flags are independent and resolve as Ultrafast > Fast > client:
-//   - ForceOpenAIUltrafast applies only to models that support Ultrafast
-//     (openAIModelSupportsUltrafast) and yields "ultrafast".
-//   - Otherwise ForceOpenAIFast yields "priority", for every model.
-//
-// So a group with only ForceOpenAIUltrafast leaves unsupported models to the
-// client, and a group with both flags falls back to Fast for them.
-func openAIGroupForcedServiceTier(ctx context.Context, account *Account, model string) string {
-	if ctx == nil || account == nil || account.Platform != PlatformOpenAI {
-		return ""
-	}
-	group, _ := ctx.Value(ctxkey.Group).(*Group)
-	if !IsGroupContextValid(group) || !groupSupportsOpenAIFast(group.Platform) {
-		return ""
-	}
-	if group.ForceOpenAIUltrafast && openAIModelSupportsUltrafast(model) {
-		// Resolve the published Pro entitlement first, then account-specific grants.
-		if base := openai.GPT62ModelID(model); base != "" && account.IsOpenAIOAuthLike() {
-			if gpt62PlanIncludesUltrafast(account, base) {
-				return OpenAIFastTierUltrafast
-			}
-			metadata, ok := account.GetUpstreamModelMetadata(base)
-			if ok && gjson.GetBytes(metadata.CodexToolCapabilities["service_tiers"], `#(id=="ultrafast")`).Exists() {
-				return OpenAIFastTierUltrafast
-			}
-		} else {
-			return OpenAIFastTierUltrafast
-		}
-	}
-	if group.ForceOpenAIFast {
-		return OpenAIFastTierPriority
-	}
-	return ""
-}
-
 // applyOpenAIFastPolicyToBody applies the OpenAI fast policy to a raw request
 // body. When action=filter it removes the service_tier field; when
 // action=block it returns (body, *OpenAIFastBlockedError). On pass it
@@ -2764,6 +2637,32 @@ func writeOpenAIFastPolicyBlockedResponse(c *gin.Context, err *OpenAIFastBlocked
 		"error": gin.H{
 			"type":    "permission_error",
 			"message": err.Message,
+		},
+	})
+}
+
+// writeOpenAIReasoningEffortPolicyDeniedResponse writes a 403 JSON response
+// (or a Responses SSE failure event when compact/slot-wait keepalive already
+// committed HTTP 200 text/event-stream headers) for a request denied by the
+// group reasoning effort policy.
+func writeOpenAIReasoningEffortPolicyDeniedResponse(c *gin.Context, err error) {
+	if c == nil || err == nil {
+		return
+	}
+	MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+	MarkResponseCommitted(c)
+	if StopOpenAICompactSSEKeepaliveCommitted(c) ||
+		(c.Writer != nil && c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
+		writeOpenAICompactSSEFailureMessage(c, http.StatusForbidden, "permission_error", err.Error())
+		return
+	}
+	if c.Writer == nil {
+		return
+	}
+	c.JSON(http.StatusForbidden, gin.H{
+		"error": gin.H{
+			"type":    "permission_error",
+			"message": err.Error(),
 		},
 	})
 }
@@ -3281,56 +3180,33 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
 	return CanonicalRequestedReasoningEffort(nil, modelCandidates...)
 }
 
-func normalizeOpenAIReasoningEffort(raw string) string {
-	value := strings.ToLower(strings.TrimSpace(raw))
-	if value == "" {
-		return ""
-	}
-
-	// Normalize separators for "x-high"/"x_high" variants.
-	value = strings.NewReplacer("-", "", "_", "", " ", "").Replace(value)
-
-	switch value {
-	case "none", "minimal", "low", "medium", "high":
-		return value
-	case "xhigh", "extrahigh", "max":
-		return "xhigh"
-	default:
-		// Only store known effort levels for now to keep UI consistent.
-		return ""
-	}
-}
-
 func normalizeOpenAIReasoningEffortForModel(raw, model string) string {
-	if strings.EqualFold(strings.TrimSpace(raw), "none") && openai.IsGPT6SolOrLunaModelSpelling(model) {
-		return "none"
+	effort := normalizeReasoningEffortMappingSource(raw)
+	if effort == "ultra" && openai.GPT63ModelID(model) != "" {
+		return ""
 	}
-	if strings.EqualFold(strings.TrimSpace(raw), "max") && supportsOpenAIReasoningEffortMax(model) {
-		return "max"
+	if effort == "max" && usesLegacyOpenAIMaxEffort(model) {
+		return "xhigh"
 	}
-	return normalizeOpenAIReasoningEffort(raw)
+	return effort
 }
 
-// supportsOpenAIReasoningEffortMax reports model families whose upstream scale
-// has a distinct max level. Other models keep the legacy max -> xhigh behavior.
-func supportsOpenAIReasoningEffortMax(model string) bool {
-	if isOpenAIGPT6Model(model) || isOpenAIGPT56Model(model) {
-		return true
+// 新模型默认保留 max。只匹配明确的旧型号及其已知后缀，避免把相似名称误判为旧模型。
+func usesLegacyOpenAIMaxEffort(model string) bool {
+	id := strings.TrimSuffix(canonicalizeOpenAIModelAliasSpelling(model), "-openai-compact")
+	if i := strings.LastIndexByte(id, '-'); i >= 0 && isOpenAIGPT6EffortSuffix(id[i+1:]) {
+		id = id[:i]
 	}
-
-	normalized := strings.ToLower(lastOpenAIModelSegment(model))
-	normalized = strings.ReplaceAll(normalized, "_", "-")
-	switch {
-	case normalized == "minimax-m4":
-		return true
-	case strings.HasPrefix(normalized, "deepseek-v4"), strings.HasPrefix(normalized, "deepseek-flash"):
-		// deepseek-flash（= DeepSeek-V4.1-Flash）与 v4 系同为 low/high/max 档位。
-		return true
-	case strings.HasPrefix(normalized, "glm-"):
-		return true
-	case strings.HasPrefix(normalized, "kimi-"), strings.HasPrefix(normalized, "moonshot-"):
-		return true
-	case normalized == "k3" || strings.HasPrefix(normalized, "k3-") || isKimiK31Model(normalized):
+	if n := len(id); n > 11 && id[n-11] == '-' && isCodexDateSuffix(id[n-10:]) {
+		id = id[:n-11]
+	}
+	switch id {
+	case "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-codex", "codex-mini-latest",
+		"gpt-5.1", "gpt-5.1-codex", "gpt-5.1-codex-mini",
+		"gpt-5.2", "gpt-5.2-codex", "gpt-5.2-pro",
+		"gpt-5.3", "gpt-5.3-codex", "gpt-5.3-codex-spark",
+		"gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4-pro", "gpt-5.4-chat-latest",
+		"gpt-5.5", "gpt-5.5-pro":
 		return true
 	default:
 		return false
@@ -3350,7 +3226,7 @@ func validateGPT61CompatRequest(body []byte, model string) error {
 }
 
 func validateGPT61RawEffort(body []byte, model string) error {
-	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" {
+	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "" {
 		return nil
 	}
 	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
@@ -3365,4 +3241,16 @@ func validateGPT61RawEffort(body []byte, model string) error {
 		}
 	}
 	return nil
+}
+
+// normalizeDeepSeekResponsesRequestBody preserves the byte-only historical
+// contract. Active forwarding must use Checked to reject unsupported state.
+//
+//nolint:unused // Retained for build-tagged regression and historical source compatibility.
+func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte {
+	normalized, err := normalizeDeepSeekResponsesRequestBodyChecked(account, body)
+	if err != nil {
+		return body
+	}
+	return normalized
 }

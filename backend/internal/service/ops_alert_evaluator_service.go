@@ -292,7 +292,7 @@ func (s *OpsAlertEvaluatorService) evaluateOnce(interval time.Duration) {
 
 			eventsCreated++
 			if created != nil && created.ID > 0 {
-				if s.maybeSendAlertEmail(ctx, runtimeCfg, rule, created) {
+				if s.maybeSendAlertEmail(ctx, runtimeCfg, rule, created, OpsDashboardFilter{StartTime: windowStart, EndTime: windowEnd, Platform: scopePlatform, GroupID: scopeGroupID}) {
 					emailsSent++
 				}
 			}
@@ -675,7 +675,7 @@ func buildOpsAlertDescription(rule *OpsAlertRule, value float64, windowMinutes i
 	)
 }
 
-func (s *OpsAlertEvaluatorService) maybeSendAlertEmail(ctx context.Context, runtimeCfg *OpsAlertRuntimeSettings, rule *OpsAlertRule, event *OpsAlertEvent) bool {
+func (s *OpsAlertEvaluatorService) maybeSendAlertEmail(ctx context.Context, runtimeCfg *OpsAlertRuntimeSettings, rule *OpsAlertRule, event *OpsAlertEvent, filter OpsDashboardFilter) bool {
 	if s == nil || s.emailService == nil || s.opsService == nil || event == nil || rule == nil {
 		return false
 	}
@@ -707,8 +707,10 @@ func (s *OpsAlertEvaluatorService) maybeSendAlertEmail(ctx context.Context, runt
 	// Apply/update rate limiter.
 	s.emailLimiter.SetLimit(emailCfg.Alert.RateLimitPerHour)
 
-	subject := fmt.Sprintf("[Ops Alert][%s] %s", strings.TrimSpace(rule.Severity), strings.TrimSpace(rule.Name))
-	body := buildOpsAlertEmailBody(rule, event)
+	var loadErrorInsights func() *OpsErrorInsights
+	if rule.MetricType == "success_rate" || rule.MetricType == "error_rate" {
+		loadErrorInsights = newOpsAlertErrorInsightsLoader(ctx, s.opsService, filter)
+	}
 
 	anySent := false
 	for _, to := range emailCfg.Alert.Recipients {
@@ -719,14 +721,25 @@ func (s *OpsAlertEvaluatorService) maybeSendAlertEmail(ctx context.Context, runt
 		if !s.emailLimiter.Allow(time.Now().UTC()) {
 			continue
 		}
-		if s.emailService.notificationEmailService != nil {
-			if err := s.emailService.notificationEmailService.Send(ctx, NotificationEmailSendInput{
-				Event:          NotificationEmailEventOpsAlert,
-				RecipientEmail: addr,
-				RecipientName:  emailRecipientName(addr),
-				SourceType:     "ops_alert",
-				SourceID:       fmt.Sprintf("%d", event.ID),
-				Variables:      opsAlertEmailVariables(rule, event),
+		locale := notificationEmailLocaleChinese
+		notification := s.emailService.notificationEmailService
+		var insights *OpsErrorInsights
+		if loadErrorInsights != nil {
+			insights = loadErrorInsights()
+		}
+		headline, summary := opsAlertDigest(rule, event, filter, insights)
+		variables := opsAlertEmailVariables(rule, event)
+		variables["platform_headline"] = headline
+		if notification != nil {
+			if err := notification.Send(ctx, NotificationEmailSendInput{
+				Locale:           locale,
+				Event:            NotificationEmailEventOpsAlert,
+				RecipientEmail:   addr,
+				RecipientName:    emailRecipientName(addr),
+				SourceType:       "ops_alert",
+				SourceID:         fmt.Sprintf("%d", event.ID),
+				Variables:        variables,
+				RawHTMLVariables: map[string]string{"platform_summary": summary},
 			}); err == nil {
 				anySent = true
 				continue
@@ -734,7 +747,18 @@ func (s *OpsAlertEvaluatorService) maybeSendAlertEmail(ctx context.Context, runt
 				continue
 			}
 		}
-		if err := s.emailService.SendEmail(ctx, addr, subject, body); err != nil {
+		// Use the same Chinese layout when the notification service is absent or
+		// its template/configuration requires the legacy transport fallback.
+		if insights != nil {
+			variables["site_name"] = opsAlertMetadataLabel(insights.SiteName)
+		}
+		tmpl := notificationEmailOfficialTemplates[NotificationEmailEventOpsAlert][locale]
+		rendered, err := renderNotificationEmail(NotificationEmailEventOpsAlert, tmpl.Subject, tmpl.HTML, variables, map[string]string{"platform_summary": summary})
+		if err != nil {
+			continue
+		}
+		subject, body := rendered.Subject, rendered.HTML
+		if err := s.emailService.SendEmailAlternative(ctx, addr, subject, body, notificationEmailPlainText(body)); err != nil {
 			// Ignore per-recipient failures; continue best-effort.
 			continue
 		}
@@ -785,39 +809,6 @@ func opsAlertEmailVariables(rule *OpsAlertRule, event *OpsAlertEvent) map[string
 		}
 	}
 	return variables
-}
-
-func buildOpsAlertEmailBody(rule *OpsAlertRule, event *OpsAlertEvent) string {
-	if rule == nil || event == nil {
-		return ""
-	}
-	metric := strings.TrimSpace(rule.MetricType)
-	value := "-"
-	threshold := fmt.Sprintf("%.2f", rule.Threshold)
-	if event.MetricValue != nil {
-		value = fmt.Sprintf("%.2f", *event.MetricValue)
-	}
-	if event.ThresholdValue != nil {
-		threshold = fmt.Sprintf("%.2f", *event.ThresholdValue)
-	}
-	return fmt.Sprintf(`
-<h2>Ops Alert</h2>
-<p><b>Rule</b>: %s</p>
-<p><b>Severity</b>: %s</p>
-<p><b>Status</b>: %s</p>
-<p><b>Metric</b>: %s %s %s</p>
-<p><b>Fired at</b>: %s</p>
-<p><b>Description</b>: %s</p>
-`,
-		htmlEscape(rule.Name),
-		htmlEscape(rule.Severity),
-		htmlEscape(event.Status),
-		htmlEscape(metric),
-		htmlEscape(rule.Operator),
-		htmlEscape(fmt.Sprintf("%s (threshold %s)", value, threshold)),
-		event.FiredAt.Format(time.RFC3339),
-		htmlEscape(event.Description),
-	)
 }
 
 func shouldSendOpsAlertEmailByMinSeverity(minSeverity string, ruleSeverity string) bool {

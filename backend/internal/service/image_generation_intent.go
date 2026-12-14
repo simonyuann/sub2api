@@ -21,10 +21,12 @@ func isOpenAIResponsesLiteHeader(value string) bool {
 }
 
 func isOpenAIResponsesLiteWebSocketPayload(body []byte) bool {
-	if len(body) == 0 || !gjson.ValidBytes(body) {
+	if len(body) == 0 {
 		return false
 	}
-	return isOpenAIResponsesLiteHeader(gjson.GetBytes(body, "client_metadata."+responsesLiteWSMetadataKey).String())
+	flag := gjson.GetBytes(body, "client_metadata."+responsesLiteWSMetadataKey).String()
+	// A lookup can succeed on incomplete JSON. Validate the entire frame before enabling Lite.
+	return isOpenAIResponsesLiteHeader(flag) && gjson.ValidBytes(body)
 }
 
 // ImageGenerationPermissionMessage returns the stable end-user error text for disabled groups.
@@ -123,7 +125,7 @@ func openAIImageGenerationIntent(endpoint string, requestedModel string, body []
 	if IsImageGenerationEndpoint(endpoint) || isOpenAIImageGenerationModel(requestedModel) {
 		return true
 	}
-	if !openAIBodyMayDeclareImageGeneration(body) {
+	if (explicit && !mayContainExplicitImageGenerationIntent(body)) || (!explicit && !openAIBodyMayDeclareImageGeneration(body)) {
 		return false
 	}
 	if validate && !gjson.ValidBytes(body) {
@@ -272,6 +274,7 @@ func openAIJSONToolsContainNativeImageGeneration(tools gjson.Result) bool {
 }
 
 func isOpenAIImageGenerationType(value string) bool {
+	// Keep mayContainExplicitImageGenerationIntent conservative if this changes.
 	return strings.TrimSpace(value) == "image_generation"
 }
 
@@ -397,6 +400,7 @@ func openAIJSONToolChoiceSelectsExplicitImageGeneration(choice gjson.Result) boo
 }
 
 func isOpenAIImageGenFunctionReference(namespace string, name string) bool {
+	// Keep mayContainExplicitImageGenerationIntent conservative if this changes.
 	namespace = strings.TrimSpace(namespace)
 	name = strings.TrimSpace(name)
 	if namespace == "image_gen" && name == "imagegen" {
@@ -560,4 +564,22 @@ func openAIJSONString(value gjson.Result) string {
 		return ""
 	}
 	return strings.TrimSpace(value.String())
+}
+
+// A false result rules out the markers used by the explicit intent checks.
+// Escaped Unicode and native tool declarations use the full validator and
+// parser, as do model or tool-choice candidates.
+// Keep this filter aligned with the recognized tool types and tool choices
+// whenever those rules gain new forms.
+func mayContainExplicitImageGenerationIntent(body []byte) bool {
+	if bytes.Contains(body, []byte("_generation")) || bytes.Contains(body, []byte(`\u`)) {
+		return true
+	}
+	if isOpenAIImageGenerationModel(gjson.GetBytes(body, "model").String()) {
+		return true
+	}
+	if !bytes.Contains(body, []byte("_gen")) || !bytes.Contains(body, []byte("_choice")) {
+		return false
+	}
+	return strings.Contains(gjson.GetBytes(body, "tool_choice").Raw, "image_gen")
 }

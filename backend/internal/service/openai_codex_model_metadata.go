@@ -26,10 +26,11 @@ func applyCodexToolCapabilities(dst, src map[string]json.RawMessage, overwrite b
 		if len(value) == 0 {
 			continue
 		}
+		// Unlike the scalar capability fields, Codex service_tiers is a
+		// non-nullable array. An explicit null declares no available tiers.
 		if field == "service_tiers" && bytes.Equal(value, []byte("null")) {
-			value = []byte("[]")
+			value = json.RawMessage("[]")
 		}
-		// These Codex fields are nullable booleans or strings, never arbitrary objects.
 		if !bytes.Equal(value, []byte("null")) {
 			if field == "service_tiers" {
 				var tiers []configuredCodexServiceTier
@@ -57,30 +58,6 @@ func applyCodexToolCapabilities(dst, src map[string]json.RawMessage, overwrite b
 	return changed
 }
 
-// On ChatGPT subscriptions, Pro 200 includes GPT-6.2 Sol Ultrafast and
-// Pro 500 includes both GPT-6.2 models. Workspace grants come from discovery.
-func gpt62PlanIncludesUltrafast(account *Account, base string) bool {
-	if !account.IsOpenAIOAuthLike() || (base != "gpt-6.2-sol" && base != "gpt-6.2-astra") {
-		return false
-	}
-	// Use the same subscription SKU aliases as the account plan picker.
-	plan := strings.Map(func(r rune) rune {
-		switch r {
-		case ' ', '-', '_':
-			return -1
-		}
-		return r
-	}, strings.ToLower(strings.TrimSpace(account.GetCredential("plan_type"))))
-	switch plan {
-	case "pro", "chatgptpro":
-		return base == "gpt-6.2-sol"
-	case "promax":
-		return true
-	default:
-		return false
-	}
-}
-
 func accountCodexToolCapabilities(account *Account, modelID string) map[string]json.RawMessage {
 	capabilities := make(map[string]json.RawMessage)
 	if account == nil {
@@ -102,7 +79,7 @@ func accountCodexToolCapabilities(account *Account, modelID string) map[string]j
 	parsed, err := url.Parse(baseURL)
 	official := err == nil && (strings.EqualFold(parsed.Hostname(), "api.openai.com") ||
 		(account.IsOpenAIOAuth() && strings.EqualFold(parsed.Hostname(), "chatgpt.com")))
-	if account.IsOpenAI() && (openai.GPT62ModelID(modelID) != "" || isOpenAIGPT6AstraModel(modelID) || openai.IsGPT61SolModelSpelling(modelID) || openai.IsGPT61TerraModelSpelling(modelID)) && official {
+	if account.IsOpenAI() && (openai.GPT63ModelID(modelID) != "" || openai.GPT62ModelID(modelID) != "" || isOpenAIGPT6AstraModel(modelID) || openai.IsGPT61SolModelSpelling(modelID) || openai.IsGPT61TerraModelSpelling(modelID)) && official {
 		defaults := map[string]json.RawMessage{
 			"supports_search_tool":  json.RawMessage("true"),
 			"apply_patch_tool_type": json.RawMessage(`"freeform"`),
@@ -120,9 +97,14 @@ func accountCodexToolCapabilities(account *Account, modelID string) map[string]j
 		target := modelID
 		if isOpenAIGPT6AstraModel(target) {
 			target = "gpt-6-astra"
+		} else if base := openai.GPT63ModelID(target); base != "" {
+			target = base
+		} else if openai.IsGPT61SolModelSpelling(target) {
+			target = "gpt-6.1-sol"
 		}
 		_, disabled := apiKeyCodexModelsWithoutResponsesLite[target]
-		if disabled && bytes.Equal(capabilities["use_responses_lite"], []byte("true")) {
+		if disabled {
+			// Override bundled defaults even when this account has no snapshot.
 			capabilities["use_responses_lite"] = json.RawMessage("false")
 		}
 	}
@@ -148,6 +130,18 @@ func accountCodexToolCapabilities(account *Account, modelID string) map[string]j
 			panic(err)
 		}
 		capabilities["service_tiers"] = tiers
+	}
+	// This function receives the mapped upstream model. A BPS relay does not
+	// implement Codex's native encrypted multi-agent message contract, even
+	// when the underlying ChatGPT model advertises it. Explicit nulls override
+	// synced/bundled declarations without disabling ordinary plaintext tools.
+	if account.isExcelBPSUpstreamModelEnabled(modelID) ||
+		(account.IsOpenAI() && shouldForwardOpenAIResponsesViaRawChatCompletions(account)) {
+		// The Chat Completions bridge can concatenate plaintext collaboration
+		// messages, but cannot consume native encrypted agent payloads. A synced
+		// native manifest must not enable v2 on a different wire protocol.
+		capabilities["multi_agent_version"] = json.RawMessage("null")
+		capabilities["multi_agent_reasoning_effort"] = json.RawMessage("null")
 	}
 	return capabilities
 }
@@ -293,8 +287,19 @@ func accountCodexModelSupportsAudioInput(account *Account, modelID string, modal
 	if len(modalities) > 0 {
 		return stringSliceContains(modalities, "audio")
 	}
-	// The bundled Codex subscription manifest declares audio for Sol. The
-	// public API model with the same slug has different input capabilities.
+	// Bundled Codex subscription manifests declare audio for GPT-6.2 Sol
+	// (subscription-only) and GPT-6.3 Astra. Official OpenAI Responses API also
+	// supports native audio input for GPT-6.3 Astra.
+	if openai.GPT63ModelID(modelID) == "gpt-6.3-astra" {
+		if account.IsOpenAIOAuthLike() {
+			return true
+		}
+		baseURL := strings.TrimSpace(account.GetCredential("base_url"))
+		if baseURL == "" {
+			baseURL = account.GetOpenAIBaseURL()
+		}
+		return account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(baseURL)
+	}
 	return account.IsOpenAIOAuthLike() && openai.GPT62ModelID(modelID) == "gpt-6.2-sol"
 }
 
@@ -533,6 +538,8 @@ func configuredCodexReasoningLevelDescription(level string) string {
 		return "Maximum reasoning depth for complex tasks"
 	case "ultra":
 		return "Maximum reasoning with automatic task delegation"
+	case "persistent":
+		return "Keep working on long-running tasks"
 	default:
 		return "Reasoning effort supported by the upstream model"
 	}

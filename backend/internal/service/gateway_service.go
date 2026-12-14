@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -216,15 +217,6 @@ func anthropicStreamEventIsTerminal(eventName, data string) bool {
 		return true
 	}
 	return gjson.Get(trimmed, "type").String() == "message_stop"
-}
-
-func cloneStringSlice(src []string) []string {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make([]string, len(src))
-	copy(dst, src)
-	return dst
 }
 
 // IsForceCacheBilling 检查是否启用强制缓存计费
@@ -506,7 +498,12 @@ var allowedHeaders = map[string]bool{
 	"content-type":                              true,
 	"accept-encoding":                           true,
 	"x-claude-code-session-id":                  true,
-	"x-client-request-id":                       true,
+	// Claude Code 2.1.139+ 在子 agent 请求上带这两个头（主线程不带）。按会话串行的
+	// 上游（如另一个 Claude Code 中转）靠它们把子 agent 拆成独立会话并行执行；
+	// 丢掉后所有子 agent 都会排在主会话后面。
+	"x-claude-code-agent-id":        true,
+	"x-claude-code-parent-agent-id": true,
+	"x-client-request-id":           true,
 }
 
 // ErrStickySessionNotFound is returned by GatewayCache.GetSessionAccountID
@@ -517,6 +514,19 @@ var ErrStickySessionNotFound = errors.New("sticky session not found")
 // ErrReasoningContentNotFound is returned by GatewayCache.GetReasoningContent
 // when no cached reasoning content exists for the reasoning item ID.
 var ErrReasoningContentNotFound = errors.New("reasoning content not found")
+
+// SessionAccountBindingSwap advances affinity only while the binding observed
+// by the selection is still current. A missing/expired binding can be rebuilt.
+type SessionAccountBindingSwap struct {
+	SessionHash       string
+	LegacySessionHash string
+	ExpectedAccountID int64
+	AccountID         int64
+	TTL               time.Duration
+	LegacyTTL         time.Duration
+	ReadLegacy        bool
+	WriteLegacy       bool
+}
 
 // GatewayCache 定义网关服务的缓存操作接口。
 // 提供粘性会话（Sticky Session）的存储、查询、刷新和删除功能。
@@ -632,6 +642,9 @@ func shouldClearStickySession(account *Account, requestedModel string) bool {
 	if account == nil {
 		return false
 	}
+	if account.IsGateway() && account.gatewayMessagesView != nil {
+		account = account.gatewayMessagesView
+	}
 	if !account.IsSchedulable() {
 		return true
 	}
@@ -652,13 +665,20 @@ type AccountSelectionResult struct {
 	Account     *Account
 	Acquired    bool
 	ReleaseFunc func()
-	WaitPlan    *AccountWaitPlan // nil means no wait allowed
+	// AccountRequestID is the exact Redis member acquired for Acquired results.
+	// Live transfer moves it into the Live lease instead of double counting.
+	AccountRequestID string
+	WaitPlan         *AccountWaitPlan // nil means no wait allowed
 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
 	stickySessionHit bool
+	// stickyBindingSnapshot survives slot waits so an older admission cannot
+	// overwrite affinity advanced by a newer selection.
+	stickyBindingSnapshot *openAIStickyBindingSnapshot
 	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的
 	// 局部 ctx 上，handler 必须经 ContextWithSelectionProfitGate 重放后才能在
 	// 调度栈之外做抢槽后终检与准入后粘性绑定。
-	profitGate *openAIProfitControlGate
+	priorityRequest *OpenAIAccountScheduleRequest
+	profitGate      *openAIProfitControlGate
 	// EffectiveGroup 与 SelectionCtx 携带 ClaudeCodeOnly 降级切换后实际生效的分组与选号上下文。
 	EffectiveGroup *Group
 	SelectionCtx   context.Context
@@ -671,13 +691,17 @@ func (r *AccountSelectionResult) ProfitGateActive() bool {
 
 // ClaudeUsage 表示Claude API返回的usage信息
 type ClaudeUsage struct {
-	InputTokens              int `json:"input_tokens"`
-	OutputTokens             int `json:"output_tokens"`
-	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-	CacheCreation5mTokens    int // 5分钟缓存创建token（来自嵌套 cache_creation 对象）
-	CacheCreation1hTokens    int // 1小时缓存创建token（来自嵌套 cache_creation 对象）
-	ImageOutputTokens        int `json:"image_output_tokens,omitempty"`
+	antiDistillationCacheKnown bool
+	antiDistillationCacheRead  int
+	antiDistillationInvalid    bool
+	antiDistillationCompleted  bool
+	InputTokens                int `json:"input_tokens"`
+	OutputTokens               int `json:"output_tokens"`
+	CacheCreationInputTokens   int `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens       int `json:"cache_read_input_tokens"`
+	CacheCreation5mTokens      int // 5分钟缓存创建token（来自嵌套 cache_creation 对象）
+	CacheCreation1hTokens      int // 1小时缓存创建token（来自嵌套 cache_creation 对象）
+	ImageOutputTokens          int `json:"image_output_tokens,omitempty"`
 
 	// thinkingTokens 是 usage.output_tokens_details.thinking_tokens（output_tokens 的子集，不另计费），
 	// 只用于转 OpenAI 格式时输出 reasoning_tokens；上游给了才算数（0 也算）。
@@ -697,11 +721,21 @@ type AudioUsage struct {
 }
 
 type ForwardResult struct {
-	RequestID string
+	antiDistillationRequestID string
+	// Only a successfully completed Claude response can receive the opt-in floor.
+	ProbePenaltyEligible bool
+	ProbePenalty         *ProbePenaltyReceipt
+	RequestID            string
 	// UpstreamHeaders 是直接上游的响应头，用于按账户配置解析上游请求标识。
 	UpstreamHeaders http.Header
 	Usage           ClaudeUsage
-	Model           string
+	// UsageUnavailable preserves unknown metering; it must never create a zero-cost success.
+	UsageUnavailable bool
+	// Numeric zero and unknown remain distinct, including partial/cache-only usage.
+	PassthroughUsage   *AnthropicPayloadUsage
+	UsageIncomplete    bool
+	UpstreamHTTPStatus int
+	Model              string
 	// UpstreamModel is the actual upstream model after mapping.
 	// Prefer empty when it is identical to Model; persistence normalizes equal values away as no-op mappings.
 	UpstreamModel string
@@ -724,6 +758,9 @@ type ForwardResult struct {
 	// lowers it to UpstreamResponseServiceTier when the upstream reports a
 	// cheaper tier (see ResolveBillingServiceTier).
 	ServiceTier *string
+	// RequestedCacheTTL 记录客户端请求里的缓存 TTL（"5m" / "1h"），仅在账号开启
+	// cache_ttl_billing_from_request 时由 Forward 填写，供计费按请求档位归类缓存写入。
+	RequestedCacheTTL string
 
 	// 图片生成计费字段（图片生成模型使用）
 	ImageCount int // 生成的图片数量
@@ -742,6 +779,10 @@ type ForwardResult struct {
 	// CacheStorageTokenHours 显式上下文缓存的存储量（缓存 token 数 × 存储小时数），按计费模型的
 	// 存储单价折算为费用后叠加在 token 费用之上。
 	CacheStorageTokenHours float64
+
+	// claudeCodeMimic 记录 Anthropic API Key「模拟 Claude Code」在 system 前补的身份句，
+	// 记账时从用量里扣回（见 deductClaudeCodeMimicUsage）。
+	claudeCodeMimic claudeCodeMimicInjection
 	// UpstreamPriceMultiplier 是上游按实际请求端点计价相对计费模型价格的倍数（见 VertexUpstreamPriceMultiplier），
 	// 只作用于 token 费用；0 按 1 处理。
 	UpstreamPriceMultiplier float64
@@ -791,18 +832,25 @@ type GatewayFailureReason string
 // trigger account failover. Additive metadata keeps existing composite literals
 // source-compatible and preserves their legacy retry-next-account behavior.
 type UpstreamFailoverError struct {
-	StatusCode               int
-	ResponseBody             []byte        // 上游响应体，用于错误透传规则匹配
-	ResponseHeaders          http.Header   // 上游响应头，用于透传 cf-ray/cf-mitigated/content-type 等诊断信息
-	ForceCacheBilling        bool          // Antigravity 粘性会话切换时设为 true
-	RetryableOnSameAccount   bool          // 临时性错误（如 Google 间歇性 400、空响应），应在同一账号上重试 N 次再切换
-	SameAccountRetryDelay    time.Duration // 同账号重试的最小间隔；零值使用 handler 默认值
-	UpstreamRetryAfter       time.Duration // 上游原始 Retry-After 建议时长（未截断），用于决策与可观测日志
-	SameAccountRetryDeadline time.Time     // 同账号重试截止时间；零值表示仅受 retryLimit 限制
-	SameAccountRetryMax      int           // 可选的错误级同账号重试上限，低于 handler 默认预算时优先采用
-	RequestScopedTransient   bool          // 故障因素与账号无关（如上游按客户端身份/模型容量降载）：可同账号重试，但不得据此对账号做临时封禁
-	SafeToFailoverAfterWrite bool          // 仅写出 SSE 注释等非语义字节时，仍可在同一客户端流中切换账号
+	openaiWSExplicitAccountRejection bool
+	// QuotaRejectedBeforeExecution is set after any provisional tool receipts are restored.
+	QuotaRejectedBeforeExecution bool
+	StatusCode                   int
+	ResponseBody                 []byte        // 上游响应体，用于错误透传规则匹配
+	ResponseHeaders              http.Header   // 上游响应头，用于透传 cf-ray/cf-mitigated/content-type 等诊断信息
+	ForceCacheBilling            bool          // Antigravity 粘性会话切换时设为 true
+	RetryableOnSameAccount       bool          // 临时性错误（如 Google 间歇性 400、空响应），应在同一账号上重试 N 次再切换
+	SameAccountRetryDelay        time.Duration // 同账号重试的最小间隔；零值使用 handler 默认值
+	SameAccountRetryDeadline     time.Time     // 同账号重试截止时间；零值表示仅受 retryLimit 限制
+	SameAccountRetryMax          int           // 可选的错误级同账号重试上限，低于 handler 默认预算时优先采用
+	RequestScopedTransient       bool          // 故障因素与账号无关（如上游按客户端身份/模型容量降载）：可同账号重试，但不得据此对账号做临时封禁
+	SafeToFailoverAfterWrite     bool          // 仅写出 SSE 注释等非语义字节时，仍可在同一客户端流中切换账号
+	// HeaderTimeoutSubmitted marks a failover caused by an OpenAI response-header
+	// timeout after the request was written. The upstream may have billed the
+	// attempt; the successful usage record adds one retry surcharge unit.
+	HeaderTimeoutSubmitted   bool
 	BoundUpstreamPassthrough bool          // 绑定显式缓存的请求在上游网关账号上收到的 429 / 5xx：反映持有缓存的上游账号状态，原样回写不走错误映射
+	UpstreamRetryAfter       time.Duration // Unclamped upstream retry hint.
 	Stage                    GatewayFailureStage
 	Scope                    GatewayFailureScope
 	Reason                   GatewayFailureReason
@@ -832,15 +880,32 @@ func (e *UpstreamFailoverError) ShouldRetryNextAccount() bool {
 	return e != nil && e.NextAccountAction != NextAccountStop
 }
 
+// SameAccountRetryOnly separates retry affinity from account-health scope.
+// An ambiguous Grok 403 is request-scoped too, but has its own one-backup budget.
+func (e *UpstreamFailoverError) SameAccountRetryOnly() bool {
+	return e != nil && e.RequestScopedTransient && e.Scope == GatewayFailureScopeRequest && e.Reason != GrokUnknownForbiddenReason
+}
+
 func (e *UpstreamFailoverError) IsCredentialFailure() bool {
 	return e != nil && e.Stage == GatewayFailureStageAccountAuth
 }
 
+// ErrOpenAIWSModelUnavailable preserves model-scoped failures through stream
+// and WebSocket close wrappers without charging other models' account health.
+var ErrOpenAIWSModelUnavailable = errors.New("upstream websocket model unavailable")
+
+const OpenAIWSModelUnavailableReason GatewayFailureReason = "openai_ws_model_unavailable"
+
 // ShouldReportAccountScheduleFailure prevents provider- and request-scoped
-// credential failures and local request incompatibility from being misattributed
-// to account health. Legacy and inference failures retain their existing behavior.
+// credential failures from being misattributed to the selected account. Legacy
+// and inference failures retain their existing scheduler-health behavior,
+// except an Excel BPS 429, which only cools the account's BPS route, and a
+// local BPS image admission rejection, which never reached the upstream.
 func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
-	if e == nil || e.Stage == GatewayFailureStageRequestCompatibility {
+	if e == nil || e.Stage == GatewayFailureStageRequestCompatibility || e.Reason == OpenAIWSModelUnavailableReason || e.Reason == ExcelBPSRateLimitedReason || e.Reason == GrokUnknownForbiddenReason || e.IsExcelBPSImageAdmissionRejection() {
+		return false
+	}
+	if e.RequestScopedTransient && e.Scope == GatewayFailureScopeRequest {
 		return false
 	}
 	return !e.IsCredentialFailure() || e.Scope == GatewayFailureScopeAccount
@@ -904,6 +969,8 @@ type GatewayService struct {
 	userGroupRateCache    *gocache.Cache
 	userGroupRateSF       singleflight.Group
 	modelsListCache       *gocache.Cache
+	modelCatalogMu        sync.RWMutex
+	modelsListGeneration  uint64
 	modelsListCacheTTL    time.Duration
 
 	modelAvailabilityDiagCache modelAvailabilityDiagnosisCache
@@ -991,6 +1058,11 @@ func NewGatewayService(
 	}
 	if compositeResolver != nil {
 		compositeResolver.SetModelOwnershipResolver(svc.resolveCompositeModelOwnership)
+	}
+	if schedulerSnapshot != nil {
+		schedulerSnapshot.RegisterBucketInvalidationListener(func(groupID *int64) {
+			svc.InvalidateAvailableModelsCache(groupID, "")
+		})
 	}
 	svc.userGroupRateResolver = newUserGroupRateResolver(
 		userGroupRateRepo,
@@ -1475,7 +1547,7 @@ func (s *GatewayService) DoGrokNativeResponsesJSON(ctx context.Context, account 
 			}
 		}
 	}
-	upstreamReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
+	upstreamReq, err := http.NewRequestWithContext(withOAuth429WireBody(ctx, body), http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("build grok responses request: %w", err)
 	}
@@ -1484,12 +1556,13 @@ func (s *GatewayService) DoGrokNativeResponsesJSON(ctx context.Context, account 
 	upstreamReq.Header.Set("Accept", "application/json")
 	upstreamReq.Header.Set("User-Agent", defaultGrokUpstreamUserAgent())
 	applyGrokCLIHeaders(upstreamReq.Header)
-	account.ApplyHeaderOverrides(upstreamReq.Context(), upstreamReq.Header)
+	account.ApplyHeaderOverridesWithContext(upstreamReq.Context(), upstreamReq.Header)
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
 	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+	s.rateLimitService.observeQualityResponse(upstreamReq.Context(), account, resp, err)
 	if err != nil {
 		return nil, &UpstreamFailoverError{StatusCode: http.StatusBadGateway, Reason: GatewayFailureReason("grok_search_transport")}
 	}
@@ -1538,12 +1611,42 @@ func (s *GatewayService) listModelCatalogAccounts(ctx context.Context, groupID *
 }
 
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
+	legacy := s.cachedAvailableModels(ctx, groupID, platform)
+	catalog, err := s.readGatewayModelCatalog(ctx, groupID, platform)
+	if err != nil {
+		return legacy
+	}
+	models := catalog.directModels(platform)
+	if len(models) == 0 {
+		return legacy
+	}
+	combined := append(slices.Clone(legacy), models...)
+	slices.Sort(combined)
+	return slices.Compact(combined)
+}
+
+func (s *GatewayService) cachedAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
+	// The shared catalog is keyed by group/platform, not by account policy.
+	if len(apiKeyAccountIDs(ctx)) > 0 {
+		accounts, err := s.listModelCatalogAccounts(ctx, groupID)
+		if err != nil {
+			return []string{}
+		}
+		accounts = filterAPIKeyGroupAccounts(ctx, accounts)
+		if len(accounts) == 0 {
+			return []string{}
+		}
+		return availableModelsFromAccounts(accounts, groupID, platform)
+	}
 	cacheKey := modelsListCacheKey(groupID, platform)
+	s.modelCatalogMu.RLock()
+	generation := s.modelsListGeneration
+	s.modelCatalogMu.RUnlock()
 	if s.modelsListCache != nil {
 		if cached, found := s.modelsListCache.Get(cacheKey); found {
 			if models, ok := cached.([]string); ok {
 				modelsListCacheHitTotal.Add(1)
-				return cloneStringSlice(models)
+				return cloneModelCatalogSlice(models)
 			}
 		}
 	}
@@ -1555,6 +1658,19 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		return nil
 	}
 
+	models := availableModelsFromAccounts(accounts, groupID, platform)
+	s.modelCatalogMu.RLock()
+	defer s.modelCatalogMu.RUnlock()
+	if s.modelsListCache != nil && generation == s.modelsListGeneration {
+		s.modelsListCache.Set(cacheKey, cloneModelCatalogSlice(models), s.modelsListCacheTTL)
+		modelsListCacheStoreTotal.Add(1)
+	}
+	return models
+}
+
+// availableModelsFromAccounts is shared by legacy discovery and strict multi-group
+// discovery so mappings, mixed scheduling and account/group limits stay aligned.
+func availableModelsFromAccounts(accounts []Account, groupID *int64, platform string) []string {
 	// Filter by platform if specified. Mixed scheduling (a gemini group routing
 	// to antigravity accounts) is honoured here as well, so the advertised list
 	// stays in sync with what the request path can actually serve.
@@ -1571,36 +1687,69 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	// Collect unique models from all accounts
 	modelSet := make(map[string]struct{})
 	hasAnyMapping := false
+	hasInitialSelection := false
 
 	for _, acc := range accounts {
-		// Default passthrough accepts models independently of model_mapping, so a
-		// stale mapping on a passthrough account must not narrow the public list.
-		// Treat it like an unmapped account: skip its mapping here and let
-		// supplementUnmappedOpenAIModels contribute the default set. Mappings on
-		// the ordinary accounts in the same group still count.
-		if platform == PlatformOpenAI && acc.IsOpenAIPassthroughEnabled() && !acc.IsOpenAIPassthroughModelFilterEnabled() {
-			continue
-		}
 
 		mapping := acc.GetModelMapping()
-		if len(mapping) > 0 {
-			for model := range mapping {
-				// Accounts pulled in through mixed scheduling only contribute the
-				// models that belong to the listing platform (e.g. an antigravity
-				// account's claude-* mappings must not surface on a gemini group).
-				if platform != "" && acc.Platform != platform && !mixedListingModelAllowed(platform, model) {
-					continue
-				}
-				modelSet[model] = struct{}{}
-				hasAnyMapping = true
+		if acc.hasOAuthInitialModelSelection() {
+			hasInitialSelection = true
+			hasAnyMapping = true // an empty selection is an authoritative empty catalog
+		}
+		if platform == PlatformOpenAI && acc.IsOpenAIPassthroughEnabled() && !acc.IsOpenAIPassthroughModelFilterEnabled() && !acc.hasOAuthInitialModelSelection() {
+			mapping = nil
+		}
+		for model := range mapping {
+			if acc.hasOAuthInitialModelSelection() && !acc.IsModelSupported(model) {
+				continue
 			}
-		} else if acc.IsOllamaCloud() {
+			// Accounts pulled in through mixed scheduling only contribute the
+			// models that belong to the listing platform (e.g. an antigravity
+			// account's claude-* mappings must not surface on a gemini group).
+			if platform != "" && acc.Platform != platform && !mixedListingModelAllowed(platform, model) {
+				continue
+			}
+			// 账号在本分组里被限制了可用模型时，只公布允许的那部分。
+			if !acc.IsModelAllowedInGroup(groupID, model) {
+				continue
+			}
+			modelSet[model] = struct{}{}
+			hasAnyMapping = true
+		}
+		if len(mapping) == 0 && acc.IsOllamaCloud() {
 			// ollama_cloud 空 mapping：extra.allowed_models 清单即公开模型
 			// 列表（空映射下公开名=出站名）；无清单（deny-all）账号不贡献
 			// 任何模型名，与 IsModelSupported 的运行时白名单语义一致。
 			if allowed := ollamaCloudOutboundModelNames(&acc); len(allowed) > 0 {
 				hasAnyMapping = true
 				for _, model := range allowed {
+					if acc.IsModelAllowedInGroup(groupID, model) {
+						modelSet[model] = struct{}{}
+					}
+				}
+			}
+		}
+		// 没有映射的账号默认支持全部模型；在本分组被限制时改为公布限制清单里的具体模型名。
+		if len(mapping) == 0 && !acc.hasOAuthInitialModelSelection() {
+			for _, model := range groupAllowedConcreteModels(&acc, groupID) {
+				if platform != "" && acc.Platform != platform && !mixedListingModelAllowed(platform, model) {
+					continue
+				}
+				modelSet[model] = struct{}{}
+				hasAnyMapping = true
+			}
+		}
+	}
+	// A new account's empty scope cannot suppress the default catalog of an
+	// older unrestricted account in the same group. Pure legacy groups retain
+	// their existing fallback behavior.
+	if hasInitialSelection && platform != PlatformOpenAI {
+		for _, acc := range accounts {
+			if acc.hasOAuthInitialModelSelection() || len(acc.GetModelMapping()) > 0 {
+				continue
+			}
+			for _, model := range DefaultModelIDsForPlatform(acc.Platform) {
+				if (platform == "" || acc.Platform == platform || mixedListingModelAllowed(platform, model)) && acc.IsModelSupported(model) && acc.IsModelAllowedInGroup(groupID, model) {
 					modelSet[model] = struct{}{}
 				}
 			}
@@ -1615,10 +1764,6 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		}
 	}
 	if !hasAnyMapping {
-		if s.modelsListCache != nil {
-			s.modelsListCache.Set(cacheKey, []string(nil), s.modelsListCacheTTL)
-			modelsListCacheStoreTotal.Add(1)
-		}
 		return nil
 	}
 
@@ -1630,7 +1775,7 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	sort.Strings(models)
 
 	if platform == PlatformOpenAI {
-		models = supplementUnmappedOpenAIModels(accounts, models)
+		models = supplementUnmappedOpenAIModels(accounts, groupID, models)
 		models = filterRetiredOpenAIModelIDs(accounts, models)
 		// nil means "use defaults" to listing callers; an empty filtered catalog
 		// must remain authoritative instead of resurrecting retired defaults.
@@ -1639,17 +1784,13 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		}
 	}
 
-	if s.modelsListCache != nil {
-		s.modelsListCache.Set(cacheKey, cloneStringSlice(models), s.modelsListCacheTTL)
-		modelsListCacheStoreTotal.Add(1)
-	}
-	return cloneStringSlice(models)
+	return cloneModelCatalogSlice(models)
 }
 
 // compositeOwnershipQueryPlatforms 返回 ownership 候选扫描的平台全集。
 // ListModelAvailabilityCandidates 要求显式传入平台列表（空列表返回空结果），
-// 这里传入全部可承接请求的具体平台（平台清单），与旧 ListSchedulableByGroupID 的
-// 扫描范围保持一致，组隔离由该查询的 groupID 维度保证。
+// 这里传入全部可承接请求的具体平台，与旧 ListSchedulableByGroupID 的扫描范围
+// 保持一致，组隔离由该查询的 groupID 维度保证。
 func compositeOwnershipQueryPlatforms() []string {
 	return domain.ConcretePlatformIDs()
 }
@@ -1674,7 +1815,8 @@ func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, gro
 	}
 
 	cacheKey := compositeModelOwnershipCacheKey(groupID, model)
-	if s.modelsListCache != nil {
+	useCache := s.modelsListCache != nil && len(apiKeyAccountIDs(ctx)) == 0
+	if useCache {
 		if cached, found := s.modelsListCache.Get(cacheKey); found {
 			if ownership, ok := cached.(CompositeModelOwnership); ok {
 				return cloneCompositeModelOwnership(ownership), nil
@@ -1682,16 +1824,17 @@ func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, gro
 		}
 	}
 
-	// 归属取决于配置而非运行时健康：限流/临时不可调度不应让同一模型在
-	// 「唯一归属」与「歧义」之间来回翻转，否则配置错误只会间歇暴露。
-	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, &groupID, compositeOwnershipQueryPlatforms(), false)
+	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, &groupID, compositeOwnershipQueryPlatforms(), true)
 	if err != nil {
 		return CompositeModelOwnership{}, err
 	}
+	if !useCache {
+		accounts = filterAPIKeyGroupAccounts(ctx, accounts)
+	}
 
+	oauthClaimed := false
 	strongPlatforms := make(map[string]struct{})
 	wildcardPlatforms := make(map[string]struct{})
-	ownership := CompositeModelOwnership{}
 	for i := range accounts {
 		account := &accounts[i]
 		platform := strings.TrimSpace(account.Platform)
@@ -1700,11 +1843,8 @@ func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, gro
 		}
 		switch CompositeAccountClaimStrength(account, model) {
 		case CompositeClaimExplicit:
+			oauthClaimed = oauthClaimed || (account.IsOAuth() && domain.UsesOpenAIGateway(account.Platform))
 			strongPlatforms[platform] = struct{}{}
-			// OpenAI 网关族的 OAuth / setup-token 凭据只能走 OpenAI 网关：歧义请求
-			// 落到默认 Anthropic handler 时会把这些凭据送进不匹配的协议管线。
-			ownership.OpenAIGatewayOAuthClaimed = ownership.OpenAIGatewayOAuthClaimed ||
-				(account.IsOAuth() && domain.UsesOpenAIGateway(platform))
 		case CompositeClaimWildcard:
 			wildcardPlatforms[platform] = struct{}{}
 		}
@@ -1717,6 +1857,7 @@ func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, gro
 		requiredStrength = CompositeClaimWildcard
 	}
 
+	ownership := CompositeModelOwnership{OpenAIGatewayOAuthClaimed: oauthClaimed}
 	if len(claimedPlatforms) > 0 {
 		ownership.RequiredClaimStrength = requiredStrength
 	}
@@ -1736,7 +1877,7 @@ func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, gro
 			ownership.CandidatePlatforms = normalizeCompositeCandidatePlatforms(candidates)
 		}
 	}
-	if s.modelsListCache != nil {
+	if useCache {
 		s.modelsListCache.Set(cacheKey, cloneCompositeModelOwnership(ownership), s.modelsListCacheTTL)
 	}
 	return ownership, nil
@@ -1744,7 +1885,7 @@ func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, gro
 
 // cloneCompositeModelOwnership 复制候选平台切片：缓存值与调用方互不共享底层数组。
 func cloneCompositeModelOwnership(ownership CompositeModelOwnership) CompositeModelOwnership {
-	ownership.CandidatePlatforms = cloneStringSlice(ownership.CandidatePlatforms)
+	ownership.CandidatePlatforms = append([]string(nil), ownership.CandidatePlatforms...)
 	return ownership
 }
 
@@ -1757,18 +1898,11 @@ func explicitModelMappingClaims(account Account, model string) bool {
 }
 
 // GetCompositeRouteModels returns public IDs from enabled exact composite routes.
-func (s *GatewayService) GetCompositeRouteModels(ctx context.Context, groupID *int64, endpoint string, includeSystemOne bool) ([]string, error) {
+func (s *GatewayService) GetCompositeRouteModels(ctx context.Context, groupID *int64, endpoint string) ([]string, error) {
 	if s == nil || s.compositeResolver == nil || groupID == nil {
 		return nil, nil
 	}
-	return s.compositeResolver.ListExactPublicModels(ctx, *groupID, endpoint, includeSystemOne)
-}
-
-func (s *GatewayService) FilterCompositeCodexModels(ctx context.Context, groupID int64, models []string) ([]string, error) {
-	if s == nil || s.compositeResolver == nil {
-		return models, nil
-	}
-	return s.compositeResolver.FilterCodexModels(ctx, groupID, models)
+	return s.compositeResolver.ListExactPublicModels(ctx, *groupID, endpoint)
 }
 
 // GetSchedulablePlatforms returns the concrete platforms that currently have
@@ -1797,6 +1931,9 @@ func (s *GatewayService) InvalidateAvailableModelsCache(groupID *int64, platform
 	if s == nil || s.modelsListCache == nil {
 		return
 	}
+	s.modelCatalogMu.Lock()
+	defer s.modelCatalogMu.Unlock()
+	s.modelsListGeneration++
 	// composite 归属缓存与模型列表共用 modelsListCache：账号 mapping / 白名单变更时
 	// 一并失效，配置变更立即生效而不必等 TTL。
 	s.invalidateCompositeModelOwnershipCache(groupID)
@@ -1940,4 +2077,12 @@ func (s *GatewayService) debugLogGatewaySnapshot(tag string, headers http.Header
 
 	// 写入文件（调试用，并发写入可能交错但不影响可读性）
 	_, _ = f.WriteString(buf.String())
+}
+
+// Model catalogs distinguish an authoritative empty policy from no declaration.
+func cloneModelCatalogSlice(models []string) []string {
+	if models == nil {
+		return nil
+	}
+	return append([]string{}, models...)
 }

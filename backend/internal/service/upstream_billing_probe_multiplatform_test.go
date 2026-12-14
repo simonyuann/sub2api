@@ -108,10 +108,14 @@ func TestUpstreamBillingProbeGrokAccountPersistsSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
 	require.Equal(t, 0.02, snapshot.Data["resolved_rate_multiplier"])
-	require.Equal(t, "https://relay.example/v1/sub2api/billing", upstream.lastReq.URL.String())
-	require.Equal(t, "Bearer sk-grok-relay", upstream.lastReq.Header.Get("Authorization"))
-	// 非 OpenAI 平台探测使用默认传输画像。
-	require.Equal(t, HTTPUpstreamProfileDefault, HTTPUpstreamProfileFromContext(upstream.lastReq.Context()))
+	require.Len(t, upstream.requests, 2)
+	require.Equal(t, "https://relay.example/v1/sub2api/billing", upstream.requests[0].URL.String())
+	require.Equal(t, "/v1/usage", upstream.requests[1].URL.Path)
+	for _, req := range upstream.requests {
+		require.Equal(t, "Bearer sk-grok-relay", req.Header.Get("Authorization"))
+		// 非 OpenAI 平台探测使用默认传输画像。
+		require.Equal(t, HTTPUpstreamProfileDefault, HTTPUpstreamProfileFromContext(req.Context()))
+	}
 
 	persisted := decodeUpstreamBillingProbeSnapshot(account.Extra)
 	require.NotNil(t, persisted)
@@ -204,6 +208,8 @@ func TestUpstreamBillingProbeOfficialAPIBaseURLIsUnsupportedWithoutRequest(t *te
 		// 国产供应商官方域（含各协议端点）同样是官方 API，创建即开探测也不发请求。
 		{PlatformKimi, "https://api.moonshot.cn/v1"},
 		{PlatformKimi, "https://api.moonshot.cn/anthropic"},
+		{PlatformKimi, "https://api.moonshot.ai/v1"},
+		{PlatformKimi, "https://api.moonshot.ai/anthropic"},
 		{PlatformKimi, "https://api.kimi.com/coding"},
 		{PlatformZhipu, "https://open.bigmodel.cn/api/paas/v4"},
 		{PlatformZhipu, "https://open.bigmodel.cn/api/anthropic"},
@@ -251,6 +257,8 @@ func TestUpstreamBillingProbeOfficialAPIHostMatchingIsNormalized(t *testing.T) {
 	require.True(t, upstreamBillingProbeTargetIsOfficialAPI("HTTPS://OLLAMA.COM./v1"))
 	// 国产供应商官方域及子域。
 	require.True(t, upstreamBillingProbeTargetIsOfficialAPI("https://api.moonshot.cn/v1"))
+	require.True(t, upstreamBillingProbeTargetIsOfficialAPI("https://api.moonshot.ai/v1"))
+	require.True(t, upstreamBillingProbeTargetIsOfficialAPI("HTTPS://API.MOONSHOT.AI.:443/v1"))
 	require.True(t, upstreamBillingProbeTargetIsOfficialAPI("https://api.kimi.com/coding/v1"))
 	require.True(t, upstreamBillingProbeTargetIsOfficialAPI("https://open.bigmodel.cn/api/anthropic"))
 	require.True(t, upstreamBillingProbeTargetIsOfficialAPI("https://api.deepseek.com/anthropic"))
@@ -266,6 +274,8 @@ func TestUpstreamBillingProbeOfficialAPIHostMatchingIsNormalized(t *testing.T) {
 	require.False(t, upstreamBillingProbeTargetIsOfficialAPI("https://ollama.com.evil.example/v1"))
 	require.False(t, upstreamBillingProbeTargetIsOfficialAPI("https://ollama.example/v1"))
 	require.False(t, upstreamBillingProbeTargetIsOfficialAPI("https://notmoonshot.cn/v1"))
+	require.False(t, upstreamBillingProbeTargetIsOfficialAPI("https://notmoonshot.ai/v1"))
+	require.False(t, upstreamBillingProbeTargetIsOfficialAPI("https://moonshot.ai.example/v1"))
 	require.False(t, upstreamBillingProbeTargetIsOfficialAPI("https://moonshot.cn.evil.example/v1"))
 	require.False(t, upstreamBillingProbeTargetIsOfficialAPI("https://kimi.example/v1"))
 	require.False(t, upstreamBillingProbeTargetIsOfficialAPI("https://nottypesafe.ai"))

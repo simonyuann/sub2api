@@ -27,6 +27,12 @@ func normalizeKnownOpenAICodexModel(model string) string {
 	if normalized == "" {
 		return ""
 	}
+	if base := normalizeOpenAIGPT63Model(normalized); base != "" {
+		return base
+	}
+	if base := normalizeOpenAIGPT62Model(normalized); base != "" {
+		return base
+	}
 
 	if mapped := getNormalizedCodexModel(normalized); mapped != "" {
 		return mapped
@@ -37,6 +43,9 @@ func normalizeKnownOpenAICodexModel(model string) string {
 		}
 	}
 
+	if base := openai.GPT63ModelID(normalized); base != "" {
+		return base
+	}
 	if base := openai.GPT62ModelID(normalized); base != "" {
 		return base
 	}
@@ -95,6 +104,28 @@ func normalizeKnownOpenAICodexModel(model string) string {
 	default:
 		return ""
 	}
+}
+
+// normalizeOpenAIGPT63Model keeps the published GPT-6.3 Astra model distinct
+// while allowing the effort, compact, and dated suffixes used by Codex clients.
+func normalizeOpenAIGPT63Model(model string) string {
+	return openai.GPT63ModelID(model)
+}
+
+// normalizeOpenAIGPT62Model keeps the three 6.2 models distinct, including Pro.
+// Only known effort, compact and date suffixes may share a base rate card.
+func normalizeOpenAIGPT62Model(model string) string {
+	canonical := canonicalizeOpenAIModelAliasSpelling(model)
+	for _, base := range []string{"gpt-6.2-astra-pro", "gpt-6.2-astra", "gpt-6.2-sol"} {
+		if canonical == base {
+			return base
+		}
+		if suffix, ok := strings.CutPrefix(canonical, base+"-"); ok &&
+			(suffix == "max" || suffix == "openai-compact" || isKnownCodexModelSuffix(suffix)) {
+			return base
+		}
+	}
+	return ""
 }
 
 // isOpenAIGPT56Model 判断是否 GPT-5.6 系列模型；入参可为原始模型名
@@ -169,5 +200,5 @@ func firstUsageBillingModel(candidates []string) string {
 }
 
 func isOpenAIGPT6Model(model string) bool {
-	return openai.GPT62ModelID(model) != "" || openai.IsGPT61TerraModelSpelling(model) || isOpenAIGPT6AstraModel(model) || openai.IsGPT6SolOrLunaModelSpelling(model) || openai.IsGPT61SolModelSpelling(model)
+	return openai.GPT63ModelID(model) != "" || openai.GPT62ModelID(model) != "" || openai.IsGPT61TerraModelSpelling(model) || isOpenAIGPT6AstraModel(model) || openai.IsGPT6SolOrLunaModelSpelling(model) || openai.IsGPT61SolModelSpelling(model)
 }

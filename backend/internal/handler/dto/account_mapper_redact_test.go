@@ -2,12 +2,25 @@ package dto
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
+
+func TestAccountGatewayDTORedactsCallingKey(t *testing.T) {
+	account := &service.Account{Platform: service.PlatformGateway, Type: service.AccountTypeGateway,
+		Credentials: map[string]any{"upstream_kind": "new_api", "base_url": "https://gateway.example", "api_key": "synthetic-gateway-secret"}}
+	got := AccountFromServiceShallow(account)
+	require.Equal(t, "new_api", got.Credentials["upstream_kind"])
+	require.True(t, got.CredentialsStatus["has_api_key"])
+	raw, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "synthetic-gateway-secret")
+}
 
 func TestAccountFromServiceShallow_RedactsSensitiveCredentials(t *testing.T) {
 	src := &service.Account{
@@ -93,6 +106,32 @@ func TestAccountFromServiceShallow_RedactsOllamaCloudManagedExtra(t *testing.T) 
 	require.Contains(t, src.Extra, service.OllamaCloudUsageSessionExtraKey)
 }
 
+func TestAccountFromServiceShallow_RedactsCodexTurnTicketState(t *testing.T) {
+	blob := "gAAAAA" + strings.Repeat("B", 286)
+	src := &service.Account{
+		ID: 41, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Extra: map[string]any{
+			"codex_harvest_proxy_url": "http://user:legacy-proxy-secret@proxy.example.com:8080",
+			"codex_turn_ticket:gpt-6-astra": map[string]any{
+				"state":       blob,
+				"length":      292,
+				"model":       "gpt-6-astra",
+				"captured_at": time.Now().Add(-time.Minute),
+				"expires_at":  time.Now().Add(time.Hour),
+				"attempts":    3,
+			},
+		},
+	}
+	got := AccountFromServiceShallow(src)
+	require.NotContains(t, got.Extra, "codex_turn_ticket:gpt-6-astra")
+	raw, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), blob)
+	require.NotContains(t, string(raw), "legacy-proxy-secret")
+	require.NotContains(t, got.Extra, "codex_harvest_proxy_url")
+	require.Contains(t, src.Extra, "codex_harvest_proxy_url")
+}
+
 func TestAccountFromServiceShallow_NilCredentialsOmitsStatus(t *testing.T) {
 	src := &service.Account{ID: 1, Name: "n", Platform: "anthropic", Type: "oauth"}
 	got := AccountFromServiceShallow(src)
@@ -154,4 +193,17 @@ func TestAccountFromService_RedactsGrokModelDiagnostics(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(listRaw), "grok_model_diagnostics")
 	require.NotContains(t, string(listRaw), "access-secret")
+}
+
+func TestNativeCNPlatformCredentialsAreRedacted(t *testing.T) {
+	for _, platform := range []string{service.PlatformMiMo, service.PlatformDoubao, service.PlatformHunyuan} {
+		a := &service.Account{Platform: platform, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "synthetic-native-secret", "model_mapping": map[string]any{"Hy4": "Hy4"}}}
+		got := AccountFromServiceShallow(a)
+		raw, err := json.Marshal(got)
+		require.NoError(t, err)
+		require.NotContains(t, string(raw), "synthetic-native-secret")
+		require.True(t, got.CredentialsStatus["has_api_key"])
+		require.Equal(t, platform, got.Platform)
+		require.Equal(t, a.Credentials["model_mapping"], got.Credentials["model_mapping"])
+	}
 }

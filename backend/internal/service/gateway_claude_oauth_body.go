@@ -994,10 +994,7 @@ type cacheControlPath struct {
 }
 
 func collectCacheControlPaths(body []byte) (invalidThinking []cacheControlPath, messagePaths []string, toolPaths []string, systemPaths []string) {
-	// Borrow only during this synchronous scan. Returned paths/logs own their
-	// strings; no result may retain the request body after this function returns.
-	view := openAIWSPayloadStringView(body)
-	system := gjson.Get(view, "system")
+	system := gjson.GetBytes(body, "system")
 	if system.IsArray() {
 		sysIndex := 0
 		system.ForEach(func(_, item gjson.Result) bool {
@@ -1017,7 +1014,7 @@ func collectCacheControlPaths(body []byte) (invalidThinking []cacheControlPath, 
 		})
 	}
 
-	messages := gjson.Get(view, "messages")
+	messages := gjson.GetBytes(body, "messages")
 	if messages.IsArray() {
 		msgIndex := 0
 		messages.ForEach(func(_, msg gjson.Result) bool {
@@ -1045,7 +1042,7 @@ func collectCacheControlPaths(body []byte) (invalidThinking []cacheControlPath, 
 		})
 	}
 
-	tools := gjson.Get(view, "tools")
+	tools := gjson.GetBytes(body, "tools")
 	if tools.IsArray() {
 		toolIndex := 0
 		tools.ForEach(func(_, tool gjson.Result) bool {

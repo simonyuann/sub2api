@@ -127,7 +127,7 @@ func TestAdminFullAccessKeepsIdentityAndJWTBoundary(t *testing.T) {
 	}}, nil, nil, nil)
 	r := gin.New()
 	r.Use(gin.HandlerFunc(NewAdminAuthMiddleware(nil, users, settings, nil)))
-	r.GET("/api/v1/admin/future", func(c *gin.Context) {
+	r.GET("/api/v1/admin/openai/accounts/:id/quota", func(c *gin.Context) {
 		require.NotNil(t, adminaccess.FromContext(c.Request.Context()))
 		require.Nil(t, adminaccess.RestrictedFromContext(c.Request.Context()))
 		require.Equal(t, service.AuditAuthMethodAdminAPIKey, c.GetString("auth_method"))
@@ -140,7 +140,7 @@ func TestAdminFullAccessKeepsIdentityAndJWTBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		method, path string
 		status       int
-	}{{"GET", "/api/v1/admin/future", 204}, {"POST", "/api/v1/admin/settings/admin-api-keys", 403}, {"GET", "/api/v1/admin/interactive", 403}} {
+	}{{"GET", "/api/v1/admin/openai/accounts/1/quota", 204}, {"POST", "/api/v1/admin/settings/admin-api-keys", 403}, {"GET", "/api/v1/admin/interactive", 403}} {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		req.Header.Set("x-api-key", key)

@@ -1,8 +1,8 @@
 # Edge and HTTP Ingress Security
 
-Sub2API supports long-lived SSE and WebSocket requests. Protect request ingress
-and individual socket operations without imposing a fixed timeout on the entire
-response. Healthy generations can remain open while an upstream is thinking.
+Sub2API supports long-lived SSE and WebSocket requests. Protect the request
+ingress without imposing a response `WriteTimeout`: a write deadline would
+terminate healthy long generations and streams.
 
 ## Application defaults
 
@@ -15,54 +15,6 @@ response. Healthy generations can remain open while an upstream is thinking.
   image, video, and batch-image endpoints.
 - `gateway.text_max_body_size: 33554432` limits the known pure-text
   `/embeddings` and `/alpha/search` endpoints to 32 MiB.
-- `gateway.request_body_memory_budget_bytes` shares one buffering budget
-  across gateway routes and aliases. When it is set in neither the config file
-  nor `GATEWAY_REQUEST_BODY_MEMORY_BUDGET_BYTES`, startup sizes it to a quarter
-  of the process memory limit (the smallest of physical memory, the cgroup
-  limit and `GOMEMLIMIT`), never below 1 GiB, and logs the chosen value. Any
-  explicit value is used as-is (`0` disables the budget). Chunk allocations, the
-  contiguous body copy, decompressed output, JSON normalization, and a Zstd
-  decoder reservation are charged before allocation. Each phase releases the
-  intermediate allocations it no longer references: chunks after assembly,
-  compressed input and decoder workspace after decoding, and owned input after
-  normalization. The final body allocation stays charged until the handler
-  returns, including throughout a long SSE response. A preread buffer that may
-  still be referenced by middleware stays charged alongside a normalized copy.
-  Exhaustion returns 503 with `Retry-After`; a single-request
-  size violation remains 413. Set this budget to fit the instance's memory,
-  leaving headroom for connections, conversion state, caches and GC. This is
-  conservative ingress accounting, not a hard bound on total heap or RSS.
-- Compressed request output is capped at 64 MiB, with overflow rejected rather
-  than truncated. Zstd additionally has an 8 MiB window cap and one decoder
-  worker per request.
-- `gateway.request_body_read_timeout_seconds: 120` bounds a stalled body read;
-  `gateway.downstream_write_timeout_seconds: 120` bounds each write/flush.
-  Successful operations clear their deadline, so upstream thinking does not
-  consume a whole-response time budget. Zero disables the corresponding limit.
-- `gateway.max_line_size: 524288000` preserves the 500 MiB SSE line default
-  required by large base64 4K images, image-generation output and multi-image
-  responses. Upgrading does not silently lower this compatibility limit.
-  `sse_event_max_bytes: 0` inherits that cap for each complete event and
-  `sse_event_max_lines: 4096` also bounds streams of short lines without a blank
-  delimiter. `sse_queue_max_bytes: 8388608` bounds queued payload bytes; a line
-  larger than 8 MiB can occupy the queue alone, up to the line/event cap.
-  The consumer's current line and producer's scanner/read buffer are additional
-  bounded storage. The 8 MiB queue budget does not reduce the maximum size of
-  one image frame. Lower line/event limits only when the supported models and
-  output sizes fit them. Explicit event byte/line settings also apply to Grok
-  billing-ping and client-tool prefilters.
-- Detached HTTP upstream attempts may continue collecting late billing usage
-  after client cancellation, but only for a finite drain window. The window
-  follows the stream data interval timeout (180 seconds by default). OpenAI
-  image API-key/OAuth forwarding uses the image timeout (900 seconds by
-  default); Grok media retains the general drain timeout. Incoming pings do not
-  restart the window.
-  This replaces the previously unlimited post-disconnect drain: when the
-  window expires, the attempt is cancelled and only usage observed before
-  cancellation is available for settlement. Final usage arriving later may be
-  lost even if the provider continues generating and charging. Disabling the
-  stream idle timeout does not disable this drain safety limit (180 seconds;
-  OpenAI image API-key/OAuth forwarding retains a 900-second fallback).
 - H2C defaults to 50 concurrent streams per connection, a 2 MiB connection
   upload window, and a 512 KiB stream upload window.
 - Invalid credential abuse is limited in process by trusted client IP (IPv6
@@ -70,58 +22,10 @@ response. Healthy generations can remain open while an upstream is thinking.
   per-instance safety net; multi-instance enforcement still belongs at the
   load balancer, CDN, or WAF.
 
-Do not replace these controls with a single application-wide request semaphore:
-an SSE request may legitimately occupy it for many minutes. Apply connection
-and unauthenticated request controls at the edge; authenticated user/API-key
-concurrency and buffered request bytes remain the application's responsibility.
-
-Compatibility session caches (digest sessions, Responses continuation bindings
-and Anthropic digest bindings) each have fixed limits of 16,384 entries and
-32 MiB of accounted storage, including 512 bytes of bookkeeping per entry.
-These limits are not currently configurable. The least recently used entry is
-evicted when either limit is reached, even if its TTL has not expired; a TTL is
-therefore not a guarantee that a continuation binding remains available. Active
-expiry scans run at most once a minute while the cache is nonempty, and shutdown
-stops cleanup. Monitor 503 body-budget rejections, response-too-large errors,
-allocation rate, retained heap after GC, goroutine counts, usage-worker queues
-and database connection waits when tuning capacity. Notification queues may
-skip best-effort messages on overload or shutdown and log a dropped count;
-committed-charge persistence is not dropped by that notification policy.
-When the platform-quota flusher is disabled, its quota mirror update now runs
-inside the usage task with a separate five-second database deadline. Failures
-remain counted and logged for reconciliation; this path has no durable automatic
-retry. The main charge is committed idempotently before this mirror update.
-With the default `gateway.usage_record.overflow_policy: sync`, a full usage
-queue executes the task in the submitting handler. Database latency can
-therefore delay usage submission and handler completion by up to the separate
-five-second quota persistence attempt, in addition to the other usage work.
-The configured worker count is not a hard global limit on database concurrency.
-
-## Sizing the request-body budget
-
-Size `request_body_memory_budget_bytes` for the final body allocations retained
-by all active requests, plus peak workspace for requests currently being read,
-decoded or normalized. Streaming duration increases the number of retained
-bodies even after their upload has finished. The budget is not just the number
-of simultaneous uploads, and releasing an allocation's charge does not force Go
-to reclaim that unreachable memory immediately.
-
-For example, 200 long-lived streams retaining 4 MiB each account for about
-800 MiB before new uploads and decoding. Another 32 concurrent Zstd decoders
-can reserve 256 MiB of window space alone, exceeding a 1 GiB budget (the
-auto-sized value on instances with 4 GiB or less) before their input/output
-buffers are counted. Increase the budget for such a workload only with
-sufficient instance memory, or reduce concurrency/request sizes. Deployments
-that copied the old example config pin `request_body_memory_budget_bytes:
-1073741824`; remove that line to use auto-sizing. Leave separate memory headroom for SSE frames (which may be larger than
-the queue budget), conversion state, caches, connections and GC. Setting the
-budget to `0` disables ingress memory admission rather than limiting RSS.
-
-Legacy Read tool-call completion still validates the growing JSON argument
-prefix. Incremental storage removes repeated prefix allocations, but validation
-CPU can remain quadratic for large arguments delivered in many small deltas.
-Measure this separately from allocation savings; cumulative bytes allocated in
-benchmarks are not retained heap or RSS.
+Do not add a single application-wide request semaphore: an SSE request may
+legitimately occupy it for many minutes. Apply connection and unauthenticated
+request controls at the edge; authenticated user/API-key concurrency remains
+the application's responsibility.
 
 ## Trusted client IPs
 
@@ -144,6 +48,15 @@ headers are ignored completely when the switch is disabled. In that mode Gin's
 `server.trusted_proxies` chain is authoritative: configure only the exact
 CIDR/IP addresses that connect directly to Sub2API. An explicit empty list
 trusts no forwarded client IPs.
+
+When `server.trusted_proxies` is omitted, only `127.0.0.1/32` and `::1/128`
+are trusted, so local Nginx/1Panel proxies can pass the visitor address without
+extra configuration. This trusts forwarding headers supplied by local
+processes; set an explicit empty list to disable that trust. Explicit lists
+replace the defaults. Docker bridge addresses, private subnets and CDN peers
+are never added automatically. Changes require restarting Sub2API. These
+defaults also apply to auth IP guards and IP risk control, which always use
+the trusted proxy chain regardless of the compatibility switch.
 
 On the first upgrade to this mode, a legacy `false` value is changed to `true`
 only when `server.trusted_proxies` was not explicitly configured; explicit
@@ -270,6 +183,55 @@ match `text/event-stream` and can buffer SSE until the response ends. Keep
 streaming responses uncompressed while retaining compression for the web UI,
 JSON, and static assets.
 
+## Gateway Request Compression
+
+Clients can send gateway HTTP request bodies with `Content-Encoding: zstd`
+or `Content-Encoding: gzip`. Existing body limits and decoded-body safeguards
+still apply. `Accept-Encoding` is for the response and does not compress an
+upload. Supported gateway WebSocket routes negotiate `permessage-deflate`
+with their peers; WebSocket messages do not use HTTP content encodings.
+
+Native first-party ChatGPT/Codex HTTP Responses requests use `zstd` by default,
+matching the coding chosen by Codex for this backend. The public OpenAI API
+key route, custom upstreams, and other endpoints are not compressed by this
+default. Set `gateway.openai_codex_request_compression` to `zstd`, `gzip` or
+`"off"`, or use `GATEWAY_OPENAI_CODEX_REQUEST_COMPRESSION=off` as a startup
+environment override. Change the configuration and restart or roll the gateway
+instances for rollback; there is no live reload for these settings.
+
+To override the default or compress requests to another compatible HTTP upstream, add its
+exact origin (scheme, hostname and explicit port if used, without a trailing
+slash) to `gateway.upstream_request_compression` in the server configuration:
+
+```yaml
+gateway:
+  upstream_request_compression:
+    - origin: https://upstream-zstd.example.com
+      encoding: zstd
+    - origin: https://upstream-gzip.example.com
+      encoding: gzip
+```
+
+An explicit origin rule takes precedence, including an `encoding: "off"`
+rule. To disable compression entirely, set the Codex mode to `"off"` and
+remove any enabled origin rules. Only enable an origin confirmed to accept
+that coding on its JSON API. The gateway compresses replayable JSON POST bodies from
+2 KiB through 32 MiB when the encoded body is smaller. Already encoded or
+integrity-protected bodies, multipart uploads and active request captures are
+left unchanged. A local encoding failure sends the original body. Single-submission
+requests, including regionally metered requests and controlled experiments, use
+the original body from the start. A bare HTTP 415 or an explicit rejection
+that permits identity starts a ten-minute plain-body cooldown for the most
+recently rejected endpoint per origin and coding on the current gateway instance.
+The upstream transport returns the original 415 response, including its headers
+and body, to normal service error handling without a resend. The cooldown applies
+only to later independent requests, which still pass normal admission, RPM,
+authorization and upload-phase checks. Each rejected send remains visible in
+per-account HTTP response statistics.
+The gateway logs `upstream.request_compression_rejected`.
+
+## CDN Proxy Setup
+
 For a CDN deployment, first firewall the origin so only current CDN egress
 CIDRs can connect. Then configure those exact ranges as Caddy trusted proxies
 and derive upstream headers from Caddy's parsed `{client_ip}`. For example:
@@ -312,3 +274,11 @@ cannot absorb volumetric attacks, TLS floods, bandwidth saturation, or a large
 distributed source set. Those require upstream network capacity, CDN/WAF
 filtering, provider firewall rules, and origin isolation. Avoid high-cardinality
 metrics or per-request database security logs during rejection storms.
+
+## Request-body memory budget
+
+`gateway.request_body_memory_budget_bytes` is one shared instance budget across gateway aliases and text/media routes. When absent from both YAML and a non-empty `GATEWAY_REQUEST_BODY_MEMORY_BUDGET_BYTES`, startup chooses one quarter of the smallest physical RAM, cgroup v1/v2 ancestor limit and GOMEMLIMIT, with a minimum of 1 GiB. Startup logs both detected memory and chosen budget. Explicit values, including `0` (disabled), remain unchanged; remove a pinned 1073741824 value to enable automatic sizing.
+
+Read chunks, assembly, decompression, Zstd workspace and JSON normalization reserve capacity before allocation. Temporary intermediates are released after their phase; final bodies remain charged until handler return, including long SSE responses. Preread borrowed buffers stay charged to their original owner. Accepted asynchronous image tasks take over their body reservation and release it on completion/cancellation. Exhaustion returns 503 with Retry-After: 1; per-request limits remain 413. This admission budget does not bound total heap/RSS: leave headroom for stream frames, conversion state, caches, connections and GC. For example 200 streams retaining 4 MiB use about 800 MiB, before concurrent decoder workspace.
+
+Compressed output is limited to 64 MiB by default; fork callers specifying a different decoded cap retain that cap. Oversize decompression is rejected rather than truncated. Zstd has one decoder worker and an 8 MiB window cap. Cgroup files are opened through os.Root to prevent mount escape, including symlinks.

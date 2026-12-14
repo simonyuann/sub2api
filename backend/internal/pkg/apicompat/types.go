@@ -7,6 +7,7 @@ package apicompat
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 )
 
 // ---------------------------------------------------------------------------
@@ -15,6 +16,7 @@ import (
 
 // AnthropicRequest is the request body for POST /v1/messages.
 type AnthropicRequest struct {
+	DeepSeekRequestFields
 	Model       string             `json:"model"`
 	MaxTokens   int                `json:"max_tokens"`
 	System      json.RawMessage    `json:"system,omitempty"` // string or []AnthropicContentBlock
@@ -114,7 +116,8 @@ func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 
 // AnthropicImageSource describes the source data for an image content block.
 type AnthropicImageSource struct {
-	Type      string `json:"type"` // "base64" or "url"
+	FileID    string `json:"file_id,omitempty"`
+	Type      string `json:"type"` // "base64", "url", "text" or "file"
 	MediaType string `json:"media_type"`
 	Data      string `json:"data"`
 	URL       string `json:"url,omitempty"`
@@ -122,11 +125,12 @@ type AnthropicImageSource struct {
 
 // AnthropicTool describes a tool available to the model.
 type AnthropicTool struct {
-	Type         string                 `json:"type,omitempty"` // e.g. "web_search_20250305" for server tools
-	Name         string                 `json:"name"`
-	Description  string                 `json:"description,omitempty"`
-	InputSchema  json.RawMessage        `json:"input_schema,omitempty"` // JSON Schema object
-	CacheControl *AnthropicCacheControl `json:"cache_control,omitempty"`
+	deepSeekDeclaration json.RawMessage
+	Type                string                 `json:"type,omitempty"` // e.g. "web_search_20250305" for server tools
+	Name                string                 `json:"name"`
+	Description         string                 `json:"description,omitempty"`
+	InputSchema         json.RawMessage        `json:"input_schema,omitempty"` // JSON Schema object
+	CacheControl        *AnthropicCacheControl `json:"cache_control,omitempty"`
 	// DeferLoading marks a tool Claude Code reveals through ToolSearch.
 	DeferLoading bool `json:"defer_loading,omitempty"`
 }
@@ -339,6 +343,7 @@ type AnthropicDelta struct {
 
 // ResponsesRequest is the request body for POST /v1/responses.
 type ResponsesRequest struct {
+	DeepSeekRequestFields
 	PromptCacheOptions json.RawMessage     `json:"prompt_cache_options,omitempty"`
 	Model              string              `json:"model"`
 	Instructions       string              `json:"instructions,omitempty"`
@@ -363,10 +368,26 @@ type ResponsesRequest struct {
 	Stop json.RawMessage `json:"stop,omitempty"`
 }
 
+// DeepSeekRequestFields have the same object representation in all three protocols.
+type DeepSeekRequestFields struct {
+	SafetyCheck json.RawMessage `json:"safety_check,omitempty"`
+	Title       json.RawMessage `json:"title,omitempty"`
+}
+
+func (f DeepSeekRequestFields) objects() DeepSeekRequestFields {
+	if raw := bytes.TrimSpace(f.Title); len(raw) == 0 || raw[0] != '{' {
+		f.Title = nil
+	}
+	if raw := bytes.TrimSpace(f.SafetyCheck); len(raw) == 0 || raw[0] != '{' {
+		f.SafetyCheck = nil
+	}
+	return f
+}
+
 // ResponsesReasoning configures reasoning effort in the Responses API.
 type ResponsesReasoning struct {
 	Effort  string `json:"effort"`            // "low" | "medium" | "high" | "xhigh"
-	Summary string `json:"summary,omitempty"` // "auto" | "concise" | "detailed"
+	Summary string `json:"summary,omitempty"` // "none" | "auto" | "concise" | "detailed"
 }
 
 // ResponsesText configures text output options in the Responses API.
@@ -378,6 +399,9 @@ type ResponsesText struct {
 // ResponsesInputItem is one item in the Responses API input array.
 // The Type field determines which other fields are populated.
 type ResponsesInputItem struct {
+	// Only the Chat-to-Anthropic bridge populates this extension.
+	CacheControl *AnthropicCacheControl `json:"cache_control,omitempty"`
+	FileID       string                 `json:"file_id,omitempty"`
 	// Common
 	Type string `json:"type,omitempty"` // "message" for role-based messages
 
@@ -444,12 +468,14 @@ type ResponsesAnnotation struct {
 
 // ResponsesContentPart is a typed content part in a Responses message.
 type ResponsesContentPart struct {
-	PromptCacheBreakpoint json.RawMessage       `json:"prompt_cache_breakpoint,omitempty"`
-	Type                  string                `json:"type"` // "input_text" | "output_text" | "refusal" | "input_image" | "input_file"
-	Text                  string                `json:"text,omitempty"`
-	Refusal               string                `json:"refusal,omitempty"`   // type=refusal
-	ImageURL              string                `json:"image_url,omitempty"` // data URI for input_image
-	Annotations           []ResponsesAnnotation `json:"annotations,omitempty"`
+	// Only the Chat-to-Anthropic bridge populates this extension.
+	CacheControl          *AnthropicCacheControl `json:"cache_control,omitempty"`
+	PromptCacheBreakpoint json.RawMessage        `json:"prompt_cache_breakpoint,omitempty"`
+	Type                  string                 `json:"type"` // "input_text" | "output_text" | "refusal" | "input_image" | "input_file"
+	Text                  string                 `json:"text,omitempty"`
+	Refusal               string                 `json:"refusal,omitempty"`   // type=refusal
+	ImageURL              string                 `json:"image_url,omitempty"` // data URI for input_image
+	Annotations           []ResponsesAnnotation  `json:"annotations,omitempty"`
 
 	// input_file fields.
 	Filename string `json:"filename,omitempty"`
@@ -459,11 +485,13 @@ type ResponsesContentPart struct {
 
 // ResponsesTool describes a tool in the Responses API.
 type ResponsesTool struct {
-	Type        string          `json:"type"` // "function" | "custom" | "web_search" | "x_search" | "local_shell" etc.
-	Name        string          `json:"name,omitempty"`
-	Description string          `json:"description,omitempty"`
-	Parameters  json.RawMessage `json:"parameters,omitempty"`
-	Strict      *bool           `json:"strict,omitempty"`
+	CacheControl        *AnthropicCacheControl `json:"cache_control,omitempty"`
+	deepSeekDeclaration json.RawMessage
+	Type                string          `json:"type"` // "function" | "custom" | "web_search" | "x_search" | "local_shell" etc.
+	Name                string          `json:"name,omitempty"`
+	Description         string          `json:"description,omitempty"`
+	Parameters          json.RawMessage `json:"parameters,omitempty"`
+	Strict              *bool           `json:"strict,omitempty"`
 	// type=tool_search: "client" means the caller executes the search.
 	Execution string `json:"execution,omitempty"`
 
@@ -485,6 +513,10 @@ func (t *ResponsesTool) UnmarshalJSON(data []byte) error {
 	var name string
 	if err := json.Unmarshal(data, &name); err == nil {
 		*t = ResponsesTool{Type: "custom", Name: name}
+		return nil
+	}
+	if typ, name, decl := deepSeekToolDeclaration(data); decl != nil {
+		*t = ResponsesTool{Type: typ, Name: name, deepSeekDeclaration: decl}
 		return nil
 	}
 	type alias ResponsesTool
@@ -570,14 +602,40 @@ type ResponsesOutput struct {
 	Action *WebSearchAction `json:"action,omitempty"`
 }
 
-// MarshalJSON keeps message and tool_search_call items consistent with their
-// streamed representation. Other output types retain their default encoding.
+// MarshalJSON 处理 tool_search_call 项的线上形态（复用 CallID/Arguments 字段）：
+// execution 固定为 "client"（codex 的必填字段，非 client 的调用会被静默忽略），
+// arguments 是 JSON 对象而非 function_call 语义下的字符串。reasoning 项始终提供
+// summary 数组（关闭摘要时为空），其余类型走默认结构体序列化。
+// message 项复用流式 wire 编码，保留 annotations 与 refusal 字段。
 func (o ResponsesOutput) MarshalJSON() ([]byte, error) {
-	if o.Type == "message" || o.Type == "tool_search_call" {
+	if o.Type == "message" {
 		return json.Marshal(responsesItemWire(&o))
 	}
 	type responsesOutputAlias ResponsesOutput
-	return json.Marshal(responsesOutputAlias(o))
+	if o.Type == "reasoning" {
+		summary := o.Summary
+		if summary == nil {
+			summary = []ResponsesSummary{}
+		}
+		return json.Marshal(struct {
+			responsesOutputAlias
+			Summary []ResponsesSummary `json:"summary"`
+		}{responsesOutputAlias: responsesOutputAlias(o), Summary: summary})
+	}
+	if o.Type != "tool_search_call" {
+		return json.Marshal(responsesOutputAlias(o))
+	}
+	m := map[string]any{
+		"type":      o.Type,
+		"id":        o.ID,
+		"call_id":   o.CallID,
+		"execution": "client",
+		"arguments": toolSearchCallArgumentsJSON(o.Arguments),
+	}
+	if o.Status != "" {
+		m["status"] = o.Status
+	}
+	return json.Marshal(m)
 }
 
 // UnmarshalJSON accepts both the Responses function-call string form and the
@@ -734,7 +792,10 @@ func (u *ResponsesUsage) UnmarshalJSON(data []byte) error {
 
 // ResponsesInputTokensDetails breaks down input token usage.
 type ResponsesInputTokensDetails struct {
-	CachedTokens        int `json:"cached_tokens,omitempty"`
+	// cached_tokens 不带 omitempty：Codex 的 ResponseCompletedInputTokensDetails
+	// 把该字段反序列化为必填（无 serde default），缺字段会让整条
+	// response.completed 解析失败。零值必须显式输出。
+	CachedTokens        int `json:"cached_tokens"`
 	AudioTokens         int `json:"audio_tokens,omitempty"`
 	CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
 	CacheWriteTokens    int `json:"cache_write_tokens,omitempty"`
@@ -742,7 +803,10 @@ type ResponsesInputTokensDetails struct {
 
 // ResponsesOutputTokensDetails breaks down output token usage.
 type ResponsesOutputTokensDetails struct {
-	ReasoningTokens          int `json:"reasoning_tokens,omitempty"`
+	// reasoning_tokens 同样不带 omitempty：Codex 的
+	// ResponseCompletedOutputTokensDetails 要求该字段必填，只输出空对象
+	// `output_tokens_details:{}` 会被严格客户端拒绝。
+	ReasoningTokens          int `json:"reasoning_tokens"`
 	AudioTokens              int `json:"audio_tokens,omitempty"`
 	AcceptedPredictionTokens int `json:"accepted_prediction_tokens,omitempty"`
 	RejectedPredictionTokens int `json:"rejected_prediction_tokens,omitempty"`
@@ -809,6 +873,7 @@ type ResponsesStreamEvent struct {
 
 // ChatCompletionsRequest is the request body for POST /v1/chat/completions.
 type ChatCompletionsRequest struct {
+	DeepSeekRequestFields
 	PromptCacheOptions  json.RawMessage    `json:"prompt_cache_options,omitempty"`
 	Model               string             `json:"model"`
 	Messages            []ChatMessage      `json:"messages"`
@@ -823,14 +888,38 @@ type ChatCompletionsRequest struct {
 	ParallelToolCalls   *bool              `json:"parallel_tool_calls,omitempty"`
 	ToolChoice          json.RawMessage    `json:"tool_choice,omitempty"`
 	ReasoningEffort     string             `json:"reasoning_effort,omitempty"` // "low" | "medium" | "high" | "xhigh"
-	ServiceTier         string             `json:"service_tier,omitempty"`
-	Stop                json.RawMessage    `json:"stop,omitempty"` // string or []string
-	ResponseFormat      json.RawMessage    `json:"response_format,omitempty"`
-	WebSearchOptions    json.RawMessage    `json:"web_search_options,omitempty"`
+	// Reasoning accepts the Responses-style nested form ({"reasoning":{"effort":...}})
+	// that some Chat clients send. EffectiveReasoningEffort gives the nested
+	// value precedence, matching inbound accounting, without mutating either field.
+	Reasoning        *ChatReasoning  `json:"reasoning,omitempty"`
+	ServiceTier      string          `json:"service_tier,omitempty"`
+	Stop             json.RawMessage `json:"stop,omitempty"` // string or []string
+	ResponseFormat   json.RawMessage `json:"response_format,omitempty"`
+	WebSearchOptions json.RawMessage `json:"web_search_options,omitempty"`
 
 	// Legacy function calling (deprecated but still supported)
 	Functions    []ChatFunction  `json:"functions,omitempty"`
 	FunctionCall json.RawMessage `json:"function_call,omitempty"`
+}
+
+// ChatReasoning is the nested reasoning object accepted on Chat Completions
+// requests for Responses compatibility.
+type ChatReasoning struct {
+	Effort string `json:"effort,omitempty"`
+}
+
+// EffectiveReasoningEffort returns the requested effort using the same
+// precedence as inbound accounting: reasoning.effort, then reasoning_effort.
+func (r *ChatCompletionsRequest) EffectiveReasoningEffort() string {
+	if r == nil {
+		return ""
+	}
+	if r.Reasoning != nil {
+		if effort := strings.TrimSpace(r.Reasoning.Effort); effort != "" {
+			return effort
+		}
+	}
+	return strings.TrimSpace(r.ReasoningEffort)
 }
 
 // ChatStreamOptions configures streaming behavior.
@@ -854,15 +943,16 @@ type ChatURLCitation struct {
 
 // ChatMessage is a single message in the Chat Completions conversation.
 type ChatMessage struct {
-	Role             string           `json:"role"` // "system" | "user" | "assistant" | "tool" | "function"
-	Content          json.RawMessage  `json:"content,omitempty"`
-	Refusal          string           `json:"refusal,omitempty"`
-	ReasoningContent string           `json:"reasoning_content,omitempty"`
-	Reasoning        string           `json:"reasoning,omitempty"`
-	Name             string           `json:"name,omitempty"`
-	ToolCalls        []ChatToolCall   `json:"tool_calls,omitempty"`
-	ToolCallID       string           `json:"tool_call_id,omitempty"`
-	Annotations      []ChatAnnotation `json:"annotations,omitempty"`
+	CacheControl     *AnthropicCacheControl `json:"cache_control,omitempty"`
+	Role             string                 `json:"role"` // "system" | "user" | "assistant" | "tool" | "function"
+	Content          json.RawMessage        `json:"content,omitempty"`
+	Refusal          string                 `json:"refusal,omitempty"`
+	ReasoningContent string                 `json:"reasoning_content,omitempty"`
+	Reasoning        string                 `json:"reasoning,omitempty"`
+	Name             string                 `json:"name,omitempty"`
+	ToolCalls        []ChatToolCall         `json:"tool_calls,omitempty"`
+	ToolCallID       string                 `json:"tool_call_id,omitempty"`
+	Annotations      []ChatAnnotation       `json:"annotations,omitempty"`
 
 	// Legacy function calling
 	FunctionCall *ChatFunctionCall `json:"function_call,omitempty"`
@@ -870,11 +960,13 @@ type ChatMessage struct {
 
 // ChatContentPart is a typed content part in a multi-modal message.
 type ChatContentPart struct {
-	PromptCacheBreakpoint json.RawMessage `json:"prompt_cache_breakpoint,omitempty"`
-	Type                  string          `json:"type"` // "text" | "image_url" | "file"
-	Text                  string          `json:"text,omitempty"`
-	ImageURL              *ChatImageURL   `json:"image_url,omitempty"`
-	File                  *ChatFile       `json:"file,omitempty"`
+	CacheControl          *AnthropicCacheControl `json:"cache_control,omitempty"`
+	PromptCacheBreakpoint json.RawMessage        `json:"prompt_cache_breakpoint,omitempty"`
+	Type                  string                 `json:"type"` // "text" | "image_url" | "file"
+	Text                  string                 `json:"text,omitempty"`
+	ImageURL              *ChatImageURL          `json:"image_url,omitempty"`
+	File                  *ChatFile              `json:"file,omitempty"`
+	FileID                string                 `json:"file_id,omitempty"`
 }
 
 // ChatImageURL contains the URL for an image content part.
@@ -892,8 +984,13 @@ type ChatFile struct {
 
 // ChatTool describes a tool available to the model.
 type ChatTool struct {
-	Type     string        `json:"type"` // "function" | "web_search" | "code_execution" | "x_search"
-	Function *ChatFunction `json:"function,omitempty"`
+	CacheControl        *AnthropicCacheControl `json:"cache_control,omitempty"`
+	deepSeekDeclaration json.RawMessage
+	Type                string        `json:"type"` // "function" | "web_search" | "code_execution" | "x_search" | "deepseek_web_search" | "deepseek_read_url"
+	Function            *ChatFunction `json:"function,omitempty"`
+	// Name is the tool name for name-carrying server tools such as the DeepSeek
+	// extensions ("deepseek_web_search" / "deepseek_read_url").
+	Name string `json:"name,omitempty"`
 
 	// type=x_search
 	AllowedXHandles          []string `json:"allowed_x_handles,omitempty"`
@@ -906,19 +1003,22 @@ type ChatTool struct {
 
 // ChatFunction describes a function tool definition.
 type ChatFunction struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	Parameters  json.RawMessage `json:"parameters,omitempty"`
-	Strict      *bool           `json:"strict,omitempty"`
+	CacheControl *AnthropicCacheControl `json:"cache_control,omitempty"`
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description,omitempty"`
+	Parameters   json.RawMessage        `json:"parameters,omitempty"`
+	Strict       *bool                  `json:"strict,omitempty"`
 }
 
 // ChatToolCall represents a tool call made by the assistant.
 // Index is only populated in streaming chunks (omitted in non-streaming responses).
 type ChatToolCall struct {
-	Index    *int             `json:"index,omitempty"`
-	ID       string           `json:"id,omitempty"`
-	Type     string           `json:"type,omitempty"` // "function"
-	Function ChatFunctionCall `json:"function"`
+	ExtraContent json.RawMessage        `json:"extra_content,omitempty"`
+	CacheControl *AnthropicCacheControl `json:"cache_control,omitempty"`
+	Index        *int                   `json:"index,omitempty"`
+	ID           string                 `json:"id,omitempty"`
+	Type         string                 `json:"type,omitempty"` // "function"
+	Function     ChatFunctionCall       `json:"function"`
 }
 
 // ChatFunctionCall contains the function name and arguments.

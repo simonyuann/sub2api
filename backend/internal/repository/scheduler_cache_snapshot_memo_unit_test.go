@@ -4,6 +4,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -236,19 +237,33 @@ func TestSchedulerCacheSnapshotMemoRepeatReadsFetchTagsAndExpiredLastUsed(t *tes
 	recorder.reset()
 	second := memoRead(t, cache, bucket)
 	require.Equal(t, []string{
-		"mget " + schedulerBucketKey(schedulerReadyPrefix, bucket),
+		"get " + schedulerBucketKey(schedulerReadyPrefix, bucket),
+		"get " + schedulerBucketKey(schedulerActivePrefix, bucket),
+		"get " + schedulerAccountMetaRevisionKey,
+		"get " + memoAnthropicRevisionKey,
+		"exists " + schedulerAccountMetaKey("1"),
 	}, recorder.recorded(), "last_used read within its max age is reused")
 
 	clock.Advance(schedulerLastUsedCacheMaxAge)
 	recorder.reset()
 	memoRead(t, cache, bucket)
 	require.Equal(t, []string{
-		"mget " + schedulerBucketKey(schedulerReadyPrefix, bucket),
+		"get " + schedulerBucketKey(schedulerReadyPrefix, bucket),
+		"get " + schedulerBucketKey(schedulerActivePrefix, bucket),
+		"get " + schedulerAccountMetaRevisionKey,
+		"get " + memoAnthropicRevisionKey,
+		"exists " + schedulerAccountMetaKey("1"),
 		"mget " + schedulerLastUsedKey("1"),
 	}, recorder.recorded())
 
 	require.Equal(t, []int64{1, 2, 3}, memoIDs(second))
-	require.Equal(t, first, second)
+	// Memo copies intentionally have different private map-pointer cache keys.
+	// Compare every wire-visible field and separately assert independent objects.
+	firstJSON, err := json.Marshal(first)
+	require.NoError(t, err)
+	secondJSON, err := json.Marshal(second)
+	require.NoError(t, err)
+	require.JSONEq(t, string(firstJSON), string(secondJSON))
 	for i := range first {
 		require.NotSame(t, first[i], second[i])
 	}
@@ -277,6 +292,13 @@ func TestSchedulerCacheSnapshotMemoLastUsedIsFreshAndCopiesAreIndependent(t *tes
 	require.Zero(t, recorder.countPrefix("zrange "), "last_used updates must not invalidate the decoded snapshot")
 	require.Equal(t, latest, *second[0].LastUsedAt)
 	require.Equal(t, embedded, *first[0].LastUsedAt, "an earlier result must not observe later reads")
+
+	// A caller must not mutate cached last_used or nested model mappings.
+	*second[0].LastUsedAt = embedded.Add(24 * time.Hour)
+	second[0].Credentials["model_mapping"].(map[string]any)["claude-sonnet"] = "poisoned"
+	independent := memoRead(t, cache, bucket)
+	require.Equal(t, latest, *independent[0].LastUsedAt)
+	require.Equal(t, "sonnet-a", independent[0].GetMappedModel("claude-sonnet"))
 
 	// 修改返回对象的顶层字段只影响本次结果。
 	second[0].Schedulable = false
@@ -426,17 +448,29 @@ func TestSchedulerCacheSnapshotMemoEmptyAndNilMetadataAreNotCached(t *testing.T)
 	ctx := context.Background()
 	cache, _, _ := newSchedulerCacheMemoUnit(t, defaultSchedulerSnapshotWriteChunkSize)
 
-	t.Run("empty zset", func(t *testing.T) {
+	t.Run("published empty snapshot", func(t *testing.T) {
 		bucket := memoTestBucket(110)
 		_, err := cache.writeAccountIDs(ctx, []service.Account{memoTestAccount(81, "a")})
 		require.NoError(t, err)
 		memoPublish(t, cache, bucket)
-		memoRequireMiss(t, cache, bucket)
+		snapshot, hit, err := cache.GetSnapshot(ctx, bucket)
+		require.NoError(t, err)
+		require.True(t, hit)
+		require.Empty(t, snapshot)
+		require.Nil(t, cache.lookupSnapshotEntry(bucket.String()), "empty pools need no account memo")
 
 		active := cache.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Val()
 		require.NotEmpty(t, active)
-		require.NoError(t, cache.rdb.ZAdd(ctx, schedulerSnapshotKey(bucket, active), redis.Z{Score: 0, Member: "81"}).Err())
+		memoPublish(t, cache, bucket, memoTestAccount(81, "a"))
 		require.Equal(t, []int64{81}, memoIDs(memoRead(t, cache, bucket)))
+	})
+
+	t.Run("missing nonempty zset", func(t *testing.T) {
+		bucket := memoTestBucket(112)
+		memoPublish(t, cache, bucket, memoTestAccount(93, "a"))
+		active := cache.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Val()
+		require.NoError(t, cache.rdb.Del(ctx, schedulerSnapshotKey(bucket, active)).Err())
+		memoRequireMiss(t, cache, bucket)
 	})
 
 	t.Run("nil metadata", func(t *testing.T) {
@@ -566,7 +600,7 @@ func TestSchedulerCacheSnapshotMemoWriteAccountIDsAdvancesRevision(t *testing.T)
 		require.Len(t, batches, 2, "one execution per chunk")
 		require.Equal(t, []string{
 			"set " + schedulerAccountKey("133"),
-			"set " + schedulerAccountMetaKey("133"),
+			"getset " + schedulerAccountMetaKey("133"),
 			"set " + memoAnthropicRevisionKey,
 			"set " + geminiRevisionKey,
 		}, batches[1])
@@ -580,8 +614,14 @@ func TestSchedulerCacheSnapshotMemoWriteAccountIDsAdvancesRevision(t *testing.T)
 		recorder.reset()
 		_, err = cache.writeAccountIDs(ctx, accounts[:1])
 		require.NoError(t, err)
-		require.Equal(t, []string{"mget " + schedulerAccountKey("131")}, recorder.recorded(),
-			"an unchanged payload is only read back")
+		require.Equal(t, []string{
+			"mget " + schedulerAccountKey("131"),
+			"persist " + schedulerAccountKey("131"),
+			"exists " + schedulerAccountKey("131"),
+			"persist " + schedulerAccountMetaKey("131"),
+			"exists " + schedulerAccountMetaKey("131"),
+		}, recorder.recorded(),
+			"an unchanged payload only clears legacy TTL without rewriting content")
 		require.Equal(t, first, memoRevision(t, cache, memoAnthropicRevisionKey),
 			"an unchanged payload must not rewrite the account or advance its revision")
 	})
@@ -600,9 +640,9 @@ func TestSchedulerCacheSnapshotMemoWriteAccountIDsAdvancesRevision(t *testing.T)
 		require.Len(t, batches, 2, "no extra execution for the revision")
 		require.Equal(t, []string{
 			"set " + schedulerAccountKey("143"),
-			"set " + schedulerAccountMetaKey("143"),
+			"getset " + schedulerAccountMetaKey("143"),
 			"set " + schedulerAccountKey("144"),
-			"set " + schedulerAccountMetaKey("144"),
+			"getset " + schedulerAccountMetaKey("144"),
 			"set " + memoAnthropicRevisionKey,
 		}, batches[1])
 		require.Len(t, recorder.recorded(), 11, "one payload read per chunk plus every write inside the two pipelines")
@@ -692,7 +732,11 @@ func TestSchedulerCacheSnapshotMemoPlatformRevisionScopesInvalidation(t *testing
 	recorder.reset()
 	memoRead(t, cache, geminiSingle)
 	require.Equal(t, []string{
-		"mget " + schedulerBucketKey(schedulerReadyPrefix, geminiSingle),
+		"get " + schedulerBucketKey(schedulerReadyPrefix, geminiSingle),
+		"get " + schedulerBucketKey(schedulerActivePrefix, geminiSingle),
+		"get " + schedulerAccountMetaRevisionKey,
+		"get " + schedulerAccountMetaRevisionKeyForPlatform(service.PlatformGemini),
+		"exists " + schedulerAccountMetaKey("211"),
 	}, recorder.recorded(), "an Anthropic account write must not invalidate a Gemini bucket")
 
 	gemini.Name = "gemini-renamed"
@@ -950,7 +994,7 @@ func TestSchedulerCacheSnapshotMemoConcurrentLoadsAreCoalesced(t *testing.T) {
 			results <- err
 		}()
 	}
-	readyKey := "mget " + schedulerBucketKey(schedulerReadyPrefix, bucket)
+	readyKey := "get " + schedulerBucketKey(schedulerReadyPrefix, bucket)
 	require.Eventually(t, func() bool { return recorder.countPrefix(readyKey) == readers }, time.Second, time.Millisecond)
 	close(hook.release)
 	for i := 0; i < readers; i++ {
@@ -1082,7 +1126,7 @@ func TestSchedulerCacheSnapshotMemoLastUsedWriteInvalidatesLocalCache(t *testing
 	require.Zero(t, recorder.countPrefix("zrange "))
 }
 
-func TestSchedulerCacheSnapshotMemoChunkedMGetUsesOnePipeline(t *testing.T) {
+func TestSchedulerCacheSnapshotMemoChunkedMGetUsesBoundedPipelines(t *testing.T) {
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
@@ -1101,9 +1145,10 @@ func TestSchedulerCacheSnapshotMemoChunkedMGetUsesOnePipeline(t *testing.T) {
 	got := memoRead(t, cache, bucket)
 	require.Equal(t, []int64{161, 162, 163, 164, 165}, memoIDs(got))
 	batches := recorder.pipelineBatches()
-	require.Len(t, batches, 2, "metadata and last_used each travel in one pipeline")
-	for _, batch := range batches {
-		require.Len(t, batch, 3)
+	require.Len(t, batches, 4, "control tags plus three bounded metadata/last_used pairs")
+	require.Len(t, batches[0], 4)
+	for _, batch := range batches[1:] {
+		require.Len(t, batch, 2)
 	}
 	require.Equal(t, 3, recorder.countPrefix("mget "+schedulerAccountMetaPrefix))
 }
@@ -1142,8 +1187,8 @@ func TestSchedulerCacheSnapshotMemoKeepsNewerEntryOnLateStore(t *testing.T) {
 	require.Same(t, newer, cache.lookupSnapshotEntry("b"))
 }
 
-// 母本在发布前预解析了模型映射：副本命中时不计算签名。此处故意原地改写共享的原始映射，
-// 只用来观察副本走的是免签名路径（生产代码不会原地修改该 map）。
+// Prepared mappings are reused while request-local edits retain signature checking.
+// Mutations must remain isolated from the master and subsequent reads.
 func TestSchedulerCacheSnapshotMemoPreparesSharedModelMapping(t *testing.T) {
 	cache, _, _ := newSchedulerCacheMemoUnit(t, defaultSchedulerSnapshotWriteChunkSize)
 	bucket := memoTestBucket(121)
@@ -1161,7 +1206,8 @@ func TestSchedulerCacheSnapshotMemoPreparesSharedModelMapping(t *testing.T) {
 	rawMapping, ok := probe.Credentials["model_mapping"].(map[string]any)
 	require.True(t, ok)
 	rawMapping["claude-sonnet"] = "sonnet-mutated-in-place"
-	require.Equal(t, "sonnet-a", probe.GetMappedModel("claude-sonnet"))
+	require.Equal(t, "sonnet-mutated-in-place", probe.GetMappedModel("claude-sonnet"))
+	require.Equal(t, "sonnet-a", memoRead(t, cache, bucket)[0].GetMappedModel("claude-sonnet"), "request-local edits cannot poison the memo")
 }
 
 func TestSchedulerCacheSnapshotMemoRevisionValuesAreUnique(t *testing.T) {
@@ -1212,7 +1258,7 @@ func TestSchedulerCacheSnapshotMemoNilBeforeRealPipelineError(t *testing.T) {
 		memoTestAccount(261, "fresh"),
 		memoTestAccount(262, "wrong-type"),
 	})
-	require.Error(t, err, "a WRONGTYPE reply on the fallback SET ... GET path must fail the write")
+	require.Error(t, err, "a WRONGTYPE reply after a nil GETSET reply must fail the write")
 	require.Eventually(t, func() bool {
 		return memoRevisionValue(cache, schedulerAccountMetaRevisionKey) != ""
 	}, 2*time.Second, 5*time.Millisecond, "the global revision is advanced in the background")

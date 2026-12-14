@@ -23,6 +23,7 @@ export interface IntervalFormEntry {
 }
 
 export interface PricingFormEntry {
+  image_minimum_charge?: number | string | null
   models: string[]
   billing_mode: BillingMode
   input_price: number | string | null

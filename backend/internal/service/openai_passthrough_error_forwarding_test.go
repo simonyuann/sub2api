@@ -3,11 +3,14 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/model"
@@ -71,7 +74,8 @@ func TestOpenAIGatewayService_APIKeyPassthrough_InvalidEncryptedContentPreserves
 	require.Equal(t, "invalid_request_error", gjson.Get(body, "error.type").String())
 	require.Equal(t, "invalid_encrypted_content", gjson.Get(body, "error.code").String())
 	require.Equal(t, "input", gjson.Get(body, "error.param").String())
-	require.Contains(t, gjson.Get(body, "error.message").String(), "Encrypted content could not be decrypted or parsed.")
+	require.Equal(t, openAIEncryptedErrorRedacted, gjson.Get(body, "error.message").String())
+	require.NotContains(t, body, "gAAAAA_fake")
 	require.NotContains(t, body, "sk-upstream-secret")
 	require.NotContains(t, body, "secret-upstream.example")
 	require.False(t, gjson.Get(body, "debug").Exists())
@@ -95,7 +99,7 @@ func TestOpenAIGatewayService_APIKeyPassthrough_InvalidEncryptedContentRedactsUp
 				StatusCode: http.StatusBadRequest,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
 				Body: io.NopCloser(strings.NewReader(
-					`{"error":{"message":"https://secret-upstream.example/v1?key=secret123 rejected encrypted content for sk-test-secret-key","type":"invalid_request_error","code":"invalid_encrypted_content","param":"input"}}`,
+					`{"error":{"message":"https://secret-upstream.example/v1?key=secret123 rejected input for sk-test-secret-key","type":"invalid_request_error","code":"invalid_encrypted_content","param":"input"}}`,
 				)),
 			}},
 		}
@@ -329,10 +333,121 @@ func TestOpenAIGatewayService_APIKeyPassthrough_ContextWindowPreservesCodeAndCom
 		events := parseCompactBridgeSSE(t, stripKeepaliveComments(rec.Body.String()))
 		require.Len(t, events, 1)
 		require.Equal(t, "response.failed", events[0][0])
-		require.Contains(t, gjson.Get(events[0][1], "response.error.message").String(), "could not be verified")
+		require.Equal(t, openAIEncryptedErrorRedacted, gjson.Get(events[0][1], "response.error.message").String())
 		// 心跳已提交时 error.code 也必须保留，否则 compact 流上客户端仍无法识别该错误。
 		require.Equal(t, "invalid_encrypted_content", gjson.Get(events[0][1], "response.error.code").String())
 	})
+}
+
+func TestOpenAIGatewayService_APIKeyPassthrough_NestedErrorCodePreservesProtocolAndSanitization(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	credentials := map[string]any{
+		"api_key": "sk-test-secret-key", "base_url": "https://secret-upstream.example/v1",
+		"access_token": "fake-access-secret", "refresh_token": "fake-refresh-secret",
+	}
+	for _, tc := range []struct {
+		name       string
+		innerCode  any
+		wantCode   string
+		classified bool
+	}{
+		{"encrypted", "invalid_encrypted_content", "invalid_encrypted_content", true},
+		{"signature", "thinking_signature_invalid", "thinking_signature_invalid", true},
+		// Rules exercise the same envelope with ordinary/sensitive codes. Only
+		// the two exact protocol identifiers may bypass diagnostic redaction.
+		{"ordinary", "inner_code", "inner_code", false},
+		{"credential", "code:sk-test-secret-key", "code:[redacted]", false},
+		{"host_and_query", "code:secret-upstream.example?key=query-secret", "code:[upstream]?key=***", false},
+		{"encrypted_with_diagnostic", "invalid_encrypted_content sk-test-secret-key", openAIEncryptedErrorRedacted, false},
+		{"signature_with_diagnostic", "thinking_signature_invalid sk-test-secret-key", openAIEncryptedErrorRedacted, false},
+		{"oversized", strings.Repeat("x", openAIPassthroughClientErrorFieldMaxBytes+1), "", false},
+		{"object", map[string]any{"internal_token": "sk-test-secret-key"}, "", false},
+		{"array", []string{"sk-test-secret-key"}, "", false},
+	} {
+		for _, outer := range []struct {
+			name    string
+			present bool
+			code    any
+		}{
+			{"missing", false, nil},
+			{"null", true, nil},
+			{"empty", true, ""},
+			{"blank", true, " \t "},
+		} {
+			for _, mode := range []string{"json", "compact_committed"} {
+				t.Run(tc.name+"/"+outer.name+"/"+mode, func(t *testing.T) {
+					message := "Request rejected at secret-upstream.example?key=query-secret for sk-test-secret-key fake-access-secret fake-refresh-secret"
+					wantMessage := "Request rejected at [upstream]?key=*** for [redacted] [redacted] [redacted]"
+					if tc.classified {
+						message = "The encrypted content gAAAAA_fake could not be verified. " + message
+						wantMessage = openAIEncryptedErrorRedacted
+					}
+					inner, err := json.Marshal(map[string]any{"error": map[string]any{
+						"code": tc.innerCode, "message": message, "internal_token": "sk-test-secret-key",
+					}})
+					require.NoError(t, err)
+					errorFields := map[string]any{
+						"message": string(inner), "type": "invalid_request_error",
+						"param":          "input sk-test-secret-key secret-upstream.example?key=query-secret",
+						"internal_token": "sk-test-secret-key",
+					}
+					if outer.present {
+						errorFields["code"] = outer.code
+					}
+					body, err := json.Marshal(map[string]any{"error": errorFields, "debug": "sk-test-secret-key"})
+					require.NoError(t, err)
+					rec, c := newOpenAIPassthroughErrorTestContext()
+					if mode == "compact_committed" {
+						c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact", nil)
+						MarkOpenAICompactClientStream(c)
+						stop := StartOpenAICompactSSEKeepalive(c, time.Hour)
+						defer stop()
+						// Commit a real keepalive synchronously; no scheduler-dependent sleep.
+						keepalive, ok := c.MustGet(openAICompactSSEKeepaliveKey).(*openAICompactSSEKeepalive)
+						require.True(t, ok)
+						require.True(t, keepalive.beat())
+					}
+					if !tc.classified {
+						ruleSvc := &ErrorPassthroughService{}
+						ruleSvc.setLocalCache([]*model.ErrorPassthroughRule{{
+							ID: 1, Name: "nested-error-body", Enabled: true, Priority: 1,
+							ErrorCodes: []int{http.StatusBadRequest}, MatchMode: model.MatchModeAny,
+							Platforms: []string{PlatformOpenAI}, PassthroughCode: true, PassthroughBody: true,
+						}})
+						BindErrorPassthroughService(c, ruleSvc)
+					}
+					// Forward runs the actual classifier and response writer, including
+					// the committed compact bridge; do not test only the code helper.
+					forwardOpenAIPassthroughErrorForTest(t, c, http.StatusBadRequest, string(body), credentials)
+					payload, errorPath, wantCode := rec.Body.String(), "error", tc.wantCode
+					if mode == "compact_committed" {
+						require.Equal(t, http.StatusOK, rec.Code)
+						require.Contains(t, rec.Result().Header.Get("Content-Type"), "text/event-stream")
+						events := parseCompactBridgeSSE(t, stripKeepaliveComments(payload))
+						require.Len(t, events, 1)
+						require.Equal(t, "response.failed", events[0][0])
+						payload, errorPath = events[0][1], "response.error"
+						if wantCode == "" {
+							wantCode = "upstream_error"
+						}
+					} else {
+						require.Equal(t, http.StatusBadRequest, rec.Code)
+						require.Equal(t, "invalid_request_error", gjson.Get(payload, "error.type").String())
+						require.Equal(t, "input [redacted] [upstream]?key=***", gjson.Get(payload, "error.param").String())
+					}
+					if wantCode == "" {
+						require.False(t, gjson.Get(payload, errorPath+".code").Exists())
+					} else {
+						require.Equal(t, wantCode, gjson.Get(payload, errorPath+".code").String())
+					}
+					require.Equal(t, wantMessage, gjson.Get(payload, errorPath+".message").String())
+					for _, secret := range []string{"gAAAAA_fake", "sk-test-secret-key", "secret-upstream.example", "query-secret", "fake-access-secret", "fake-refresh-secret", "internal_token", "debug"} {
+						require.NotContains(t, rec.Body.String(), secret)
+					}
+				})
+			}
+		}
+	}
 }
 
 // forwardOpenAIPassthroughErrorForTest 让透传账号收到给定的上游错误响应，返回写给客户端的结果。
@@ -351,7 +466,7 @@ func forwardOpenAIPassthroughErrorForTest(t *testing.T, c *gin.Context, upstream
 		Credentials: credentials,
 		Extra:       map[string]any{"openai_passthrough": true}, Status: StatusActive, Schedulable: true,
 	}
-	_, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","input":"hi"}`))
+	_, err := svc.Forward(c.Request.Context(), c, account, []byte(`{"model":"gpt-5.4","input":"hi"}`))
 	require.Error(t, err)
 }
 
@@ -448,7 +563,7 @@ func TestOpenAIGatewayService_APIKeyPassthrough_StructuredErrorHardening(t *test
 			map[string]any{"api_key": "sk-test"})
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 		body := rec.Body.String()
-		require.False(t, gjson.Get(body, "error.code").Exists())
+		require.Equal(t, "context_length_exceeded", gjson.Get(body, "error.code").String())
 		require.NotContains(t, body, "tok-abcdef")
 		require.Contains(t, gjson.Get(body, "error.message").String(), "exceeds the context window")
 	})
@@ -580,5 +695,128 @@ func TestOpenAIGatewayService_APIKeyPassthrough_CompactFailedRewritesCapacityShe
 			require.Equal(t, wantCode, gjson.Get(events[0][1], "response.error.code").String())
 			require.Contains(t, gjson.Get(events[0][1], "response.error.message").String(), "at capacity")
 		})
+	}
+}
+
+// Exercise the same client oracle through Forward, including the committed
+// compact bridge. All header values and identities below are synthetic.
+func TestOpenAIGatewayService_APIKeyPassthrough_HeaderOverrideSecrets(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, branch := range []string{"default", "rule_body", "rule_message"} {
+		for _, mode := range []string{"json", "compact_committed"} {
+			for _, tc := range []struct {
+				name, template, echo, want string
+			}{
+				{"static", "relay-secret-123", "relay-secret-123", "[redacted]"},
+				{"identity_template", "relay-prefix-123{{user_id}}relay-suffix-456", "relay-prefix-12342relay-suffix-456", "[redacted]42[redacted]"},
+				{"overlapping_literals", "synthetic-primary-key-suffix", "synthetic-primary-key-suffix", "[redacted]"},
+				{"short_control", "x{{user_id}}", "ordinary text: x", "ordinary text: x"},
+				{"separator_control", "------{{user_id}}", "ordinary ------ text", "ordinary ------ text"},
+				{"identity_only_control", "{{user_id}}", "ordinary text", "ordinary text"},
+			} {
+				t.Run(branch+"/"+mode+"/"+tc.name, func(t *testing.T) {
+					rec, c := newOpenAIPassthroughErrorTestContext()
+					if mode == "compact_committed" {
+						c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact", nil)
+						MarkOpenAICompactClientStream(c)
+						stop := StartOpenAICompactSSEKeepalive(c, time.Hour)
+						defer stop()
+						keepalive, ok := c.MustGet(openAICompactSSEKeepaliveKey).(*openAICompactSSEKeepalive)
+						require.True(t, ok)
+						require.True(t, keepalive.beat())
+					}
+					c.Request = c.Request.WithContext(WithHeaderOverrideRequestScope(c.Request.Context(), 42, 84, nil))
+					code, wantCode := "invalid_encrypted_content", "invalid_encrypted_content"
+					if branch != "default" {
+						code, wantCode = "code:"+tc.echo, "code:"+tc.want
+						rules := &ErrorPassthroughService{}
+						rules.setLocalCache([]*model.ErrorPassthroughRule{{
+							ID: 1, Name: "synthetic-header-error", Enabled: true, Priority: 1,
+							ErrorCodes: []int{400}, MatchMode: model.MatchModeAny,
+							Platforms: []string{PlatformOpenAI}, PassthroughCode: true,
+							PassthroughBody: branch == "rule_body",
+						}})
+						BindErrorPassthroughService(c, rules)
+					}
+					body, err := json.Marshal(map[string]any{"error": map[string]any{
+						"code": code, "message": "Rejected " + tc.echo,
+						"type": "type:" + tc.echo, "param": "param:" + tc.echo,
+					}})
+					require.NoError(t, err)
+					forwardOpenAIPassthroughErrorForTest(t, c, 400, string(body), map[string]any{
+						"api_key": "synthetic-primary-key", "header_override_enabled": true,
+						"header_overrides": map[string]any{"x-relay-auth": tc.template},
+					})
+					payload, path := rec.Body.String(), "error"
+					if mode == "compact_committed" {
+						require.Equal(t, 200, rec.Code)
+						events := parseCompactBridgeSSE(t, stripKeepaliveComments(rec.Body.String()))
+						require.Len(t, events, 1)
+						require.Equal(t, "response.failed", events[0][0])
+						payload, path = events[0][1], "response.error"
+					} else {
+						require.Equal(t, 400, rec.Code)
+						if branch != "rule_message" {
+							require.Equal(t, "type:"+tc.want, gjson.Get(payload, "error.type").String())
+							require.Equal(t, "param:"+tc.want, gjson.Get(payload, "error.param").String())
+						}
+					}
+					require.Equal(t, "Rejected "+tc.want, gjson.Get(payload, path+".message").String())
+					if branch != "rule_message" {
+						require.Equal(t, wantCode, gjson.Get(payload, path+".code").String())
+					}
+					for _, secret := range []string{"relay-secret-123", "relay-prefix-123", "relay-suffix-456", "synthetic-primary-key"} {
+						require.NotContains(t, rec.Body.String(), secret)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestOpenAIGatewayService_APIKeyPassthrough_ProtocolCodeWhitespaceAndSecretCollision(t *testing.T) {
+	for _, code := range []string{"invalid_encrypted_content", "thinking_signature_invalid"} {
+		for _, nested := range []bool{false, true} {
+			for _, secretCollision := range []bool{false, true} {
+				for _, compact := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/nested=%t/secret=%t/compact=%t", code, nested, secretCollision, compact), func(t *testing.T) {
+						rec, c := newOpenAIPassthroughErrorTestContext()
+						if compact {
+							MarkOpenAICompactClientStream(c)
+							stop := StartOpenAICompactSSEKeepalive(c, time.Hour)
+							defer stop()
+							keepalive, ok := c.MustGet(openAICompactSSEKeepaliveKey).(*openAICompactSSEKeepalive)
+							require.True(t, ok)
+							require.True(t, keepalive.beat())
+						}
+						fields := map[string]any{"code": " \t" + code + " ", "message": "The encrypted content gAAAAA_fake could not be verified."}
+						if nested {
+							inner, err := json.Marshal(map[string]any{"error": fields})
+							require.NoError(t, err)
+							fields = map[string]any{"message": string(inner)}
+						}
+						body, err := json.Marshal(map[string]any{"error": fields})
+						require.NoError(t, err)
+						credentials := map[string]any{"api_key": "synthetic-primary-key"}
+						want := code
+						if secretCollision {
+							credentials["header_override_enabled"] = true
+							credentials["header_overrides"] = map[string]any{"x-relay-auth": code}
+							want = "[redacted]"
+						}
+						forwardOpenAIPassthroughErrorForTest(t, c, 400, string(body), credentials)
+						payload, path := rec.Body.String(), "error"
+						if compact {
+							events := parseCompactBridgeSSE(t, stripKeepaliveComments(payload))
+							require.Len(t, events, 1)
+							payload, path = events[0][1], "response.error"
+						}
+						require.Equal(t, want, gjson.Get(payload, path+".code").String())
+						require.Equal(t, openAIEncryptedErrorRedacted, gjson.Get(payload, path+".message").String())
+						require.NotContains(t, rec.Body.String(), "gAAAAA_fake")
+					})
+				}
+			}
+		}
 	}
 }

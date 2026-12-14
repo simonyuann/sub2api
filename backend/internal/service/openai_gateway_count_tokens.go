@@ -50,6 +50,10 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	account *Account,
 	body []byte,
 ) error {
+	if account.gatewayProtocolsPending() {
+		return ErrGatewayProtocolsPending
+	}
+	body = filterDeepSeekRequest(body, account)
 	if account == nil {
 		writeOpenAIResponsesInputTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("responses input_tokens: missing account")
@@ -65,6 +69,12 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 		writeOpenAIResponsesInputTokensFallback(c, account, prepared, 0, "custom_relay")
 		return nil
 	}
+	proxyCtx, releaseProxy, proxyErr := s.beginOpenAIRequestProxy(ctx, c, account)
+	if proxyErr != nil {
+		return proxyErr
+	}
+	defer releaseProxy()
+	ctx = proxyCtx
 
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
@@ -150,6 +160,9 @@ func prepareNativeOpenAIInputTokensCountRequest(body []byte, account *Account) (
 }
 
 func shouldEstimateOpenAIInputTokensLocally(account *Account) bool {
+	if account.IsSIWCEnabled() {
+		return true
+	}
 	if account == nil || account.IsGrok() || account.IsMultiProtocolAPIKey() || account.RoutesProtocolByInbound() || account.Type == AccountTypeUpstream {
 		return true
 	}
@@ -259,6 +272,10 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	body []byte,
 	defaultMappedModel string,
 ) error {
+	if account.gatewayProtocolsPending() {
+		return ErrGatewayProtocolsPending
+	}
+	body = filterDeepSeekRequest(body, account)
 	if account == nil {
 		writeAnthropicCountTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("count_tokens: missing account")
@@ -275,7 +292,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	// /v1/responses/input_tokens），转发同样只会得到 404。
 	// Grok 无 input_tokens 端点且 GetOpenAIBaseURL 为空：composite 兼容族账号池
 	// 可选中 grok 账号，若放行会把 xAI 凭据发往 api.openai.com。
-	if account.IsMultiProtocolAPIKey() || account.IsGrok() {
+	if account.IsMultiProtocolAPIKey() || account.IsGrok() || account.IsSIWCEnabled() {
 		estimated, err := estimateAnthropicCountTokensLocally(body)
 		if err != nil {
 			writeAnthropicCountTokensError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
@@ -296,6 +313,12 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		writeAnthropicCountTokensError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return err
 	}
+	proxyCtx, releaseProxy, proxyErr := s.beginOpenAIRequestProxy(ctx, c, account)
+	if proxyErr != nil {
+		return proxyErr
+	}
+	defer releaseProxy()
+	ctx = proxyCtx
 
 	upstreamBody, err := marshalOpenAIUpstreamJSON(prepared.Request)
 	if err != nil {
@@ -480,7 +503,8 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 	}
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	applyOpenAIAPIKeyIdentityHeaders(req.Header, account, s.codexIdentityOverrideUA(account))
+	account.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
 
 	return req, nil
 }

@@ -104,12 +104,23 @@ func ApplyLegacyRequestFields(requestType RequestType, fallbackStream bool, fall
 type UsageLog struct {
 	BillingCurrency string
 	FXRate          float64
-	ID              int64
-	UserID          int64
-	APIKeyID        int64
-	AccountID       int64
-	RequestID       string
-	Model           string
+	// ImageFailureReason is read-time, allowlisted evidence from a matching
+	// terminal error. Empty means unknown; zero cost alone is not failure.
+	ImageFailureReason string
+	// Internal billing evidence; public DTOs exclude agent purchase terms.
+	AgentPricing            *AgentBillingSnapshot `json:"AgentPricing,omitempty"`
+	SLAExcluded             bool                  `json:"-"`
+	ProcurementCostSnapshot *ProcurementCostSnapshot
+	CustomerCostDetails     *CustomerCostDetails
+	// Platform snapshots the concrete upstream provider at request time. Gateway
+	// accounts use the resolved request target. Empty is unknown legacy data.
+	Platform  string
+	ID        int64
+	UserID    int64
+	APIKeyID  int64
+	AccountID int64
+	RequestID string
+	Model     string
 	// RequestedModel is the client-requested model name recorded for stable user/admin display.
 	// Empty should be treated as Model for backward compatibility with historical rows.
 	RequestedModel string
@@ -184,8 +195,12 @@ type UsageLog struct {
 	NativeCompactionV2 bool
 	DurationMs         *int
 	FirstTokenMs       *int
-	UserAgent          *string
-	IPAddress          *string
+	// QueueWaitMs is nullable pre-forward elapsed time; QueueTiming carries the
+	// measured source and separate server/forward scopes.
+	QueueWaitMs *int
+	QueueTiming *QueueTiming
+	UserAgent   *string
+	IPAddress   *string
 	// SessionID is the explicit client-provided request correlation identifier
 	// (e.g. the session_id / X-Session-Id headers). Nil when the client sent no
 	// valid session header. It is never derived from prompt_cache_key or content.

@@ -8,6 +8,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"entgo.io/ent/dialect/sql"
+	"entgo.io/ent/dialect/sql/sqljson"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/paymentorder"
@@ -32,25 +36,47 @@ func (s *PaymentConfigService) validateProviderConfig(providerKey string, config
 // --- Provider Instance CRUD ---
 
 func (s *PaymentConfigService) ListProviderInstances(ctx context.Context) ([]*dbent.PaymentProviderInstance, error) {
-	return s.entClient.PaymentProviderInstance.Query().Order(paymentproviderinstance.BySortOrder()).All(ctx)
+	instances, err := s.entClient.PaymentProviderInstance.Query().Order(paymentproviderinstance.BySortOrder()).All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, inst := range instances {
+		normalizeProviderInstanceFees(inst)
+	}
+	return instances, nil
+}
+
+func normalizeProviderInstanceFees(inst *dbent.PaymentProviderInstance) {
+	if inst == nil {
+		return
+	}
+	if inst.FeeRate != nil {
+		normalized := payment.NormalizeFeeRate(*inst.FeeRate)
+		inst.FeeRate = &normalized
+	}
+	for method, rate := range inst.MethodFeeRates {
+		inst.MethodFeeRates[method] = payment.NormalizeFeeRate(rate)
+	}
 }
 
 // ProviderInstanceResponse is the API response for a provider instance.
 type ProviderInstanceResponse struct {
-	ID              int64             `json:"id"`
-	ProviderKey     string            `json:"provider_key"`
-	Name            string            `json:"name"`
-	Config          map[string]string `json:"config"`
-	SupportedTypes  []string          `json:"supported_types"`
-	Limits          string            `json:"limits"`
-	Enabled         bool              `json:"enabled"`
-	RefundEnabled   bool              `json:"refund_enabled"`
-	AllowUserRefund bool              `json:"allow_user_refund"`
-	SortOrder       int               `json:"sort_order"`
-	PaymentMode     string            `json:"payment_mode"`
+	FeeRate         *float64           `json:"fee_rate"`
+	MethodFeeRates  map[string]float64 `json:"method_fee_rates"`
+	ID              int64              `json:"id"`
+	ProviderKey     string             `json:"provider_key"`
+	Name            string             `json:"name"`
+	Config          map[string]string  `json:"config"`
+	SupportedTypes  []string           `json:"supported_types"`
+	Limits          string             `json:"limits"`
+	Enabled         bool               `json:"enabled"`
+	RefundEnabled   bool               `json:"refund_enabled"`
+	AllowUserRefund bool               `json:"allow_user_refund"`
+	SortOrder       int                `json:"sort_order"`
+	PaymentMode     string             `json:"payment_mode"`
 }
 
-// ListProviderInstancesWithConfig returns provider instances with decrypted config.
+// ListProviderInstancesWithConfig returns provider instances with masked config.
 func (s *PaymentConfigService) ListProviderInstancesWithConfig(ctx context.Context) ([]ProviderInstanceResponse, error) {
 	instances, err := s.entClient.PaymentProviderInstance.Query().
 		Order(paymentproviderinstance.BySortOrder()).All(ctx)
@@ -59,19 +85,30 @@ func (s *PaymentConfigService) ListProviderInstancesWithConfig(ctx context.Conte
 	}
 	result := make([]ProviderInstanceResponse, 0, len(instances))
 	for _, inst := range instances {
-		resp := ProviderInstanceResponse{
-			ID: int64(inst.ID), ProviderKey: inst.ProviderKey, Name: inst.Name,
-			SupportedTypes: splitTypes(inst.SupportedTypes), Limits: inst.Limits,
-			Enabled: inst.Enabled, RefundEnabled: inst.RefundEnabled, AllowUserRefund: inst.AllowUserRefund,
-			SortOrder: inst.SortOrder, PaymentMode: inst.PaymentMode,
-		}
-		resp.Config, err = s.decryptAndMaskConfig(inst.ProviderKey, inst.Config)
+		resp, err := s.ProviderInstanceForResponse(inst)
 		if err != nil {
-			return nil, fmt.Errorf("decrypt config for instance %d: %w", inst.ID, err)
+			return nil, err
 		}
-		result = append(result, resp)
+		result = append(result, *resp)
 	}
 	return result, nil
+}
+
+// ProviderInstanceForResponse is the shared safe projection for admin reads and
+// writes. Internal CRUD callers retain the persisted entity, including config.
+func (s *PaymentConfigService) ProviderInstanceForResponse(inst *dbent.PaymentProviderInstance) (*ProviderInstanceResponse, error) {
+	normalizeProviderInstanceFees(inst)
+	config, err := s.decryptAndMaskConfig(inst.ProviderKey, inst.Config)
+	if err != nil {
+		return nil, fmt.Errorf("mask config for instance %d: %w", inst.ID, err)
+	}
+	return &ProviderInstanceResponse{
+		FeeRate: inst.FeeRate, MethodFeeRates: inst.MethodFeeRates,
+		ID: inst.ID, ProviderKey: inst.ProviderKey, Name: inst.Name, Config: config,
+		SupportedTypes: splitTypes(inst.SupportedTypes), Limits: inst.Limits,
+		Enabled: inst.Enabled, RefundEnabled: inst.RefundEnabled, AllowUserRefund: inst.AllowUserRefund,
+		SortOrder: inst.SortOrder, PaymentMode: inst.PaymentMode,
+	}, nil
 }
 
 // decryptAndMaskConfig returns the stored config with sensitive fields omitted.
@@ -103,6 +140,8 @@ var pendingOrderStatuses = []string{
 	payment.OrderStatusRecharging,
 }
 
+const bepusdtOrderRecoveryWindow = 3 * time.Hour
+
 // providerSensitiveConfigFields is the authoritative list of config keys that
 // are treated as secrets per provider. Must stay in sync with the frontend
 // definition at frontend/src/components/payment/providerConfig.ts
@@ -111,11 +150,14 @@ var pendingOrderStatuses = []string{
 // Key matching is case-insensitive. Non-listed keys (e.g. appId, notifyUrl,
 // stripe publishableKey) are returned in plaintext by the admin GET API.
 var providerSensitiveConfigFields = map[string]map[string]struct{}{
-	payment.TypeEasyPay:   {"pkey": {}},
-	payment.TypeAlipay:    {"privatekey": {}, "publickey": {}, "alipaypublickey": {}},
-	payment.TypeWxpay:     {"privatekey": {}, "apiv3key": {}, "publickey": {}},
-	payment.TypeStripe:    {"secretkey": {}, "webhooksecret": {}},
-	payment.TypeAirwallex: {"apikey": {}, "webhooksecret": {}},
+	payment.TypeBinancePay: {"apikey": {}, "secretkey": {}, "proxyurl": {}},
+	payment.TypeOKXPay:     {"apikey": {}, "secretkey": {}, "passphrase": {}, "proxyurl": {}},
+	payment.TypeBEpusdt:    {"apitoken": {}},
+	payment.TypeEasyPay:    {"pkey": {}},
+	payment.TypeAlipay:     {"privatekey": {}, "publickey": {}, "alipaypublickey": {}},
+	payment.TypeWxpay:      {"privatekey": {}, "apiv3key": {}, "publickey": {}},
+	payment.TypeStripe:     {"secretkey": {}, "webhooksecret": {}},
+	payment.TypeAirwallex:  {"apikey": {}, "webhooksecret": {}},
 }
 
 // providerPendingOrderProtectedConfigFields lists config keys that cannot be
@@ -123,11 +165,21 @@ var providerSensitiveConfigFields = map[string]map[string]struct{}{
 // all provider identity fields that are snapshotted into orders or used by
 // webhook/refund verification.
 var providerPendingOrderProtectedConfigFields = map[string]map[string]struct{}{
-	payment.TypeEasyPay:   {"pkey": {}, "pid": {}},
-	payment.TypeAlipay:    {"privatekey": {}, "publickey": {}, "alipaypublickey": {}, "appid": {}},
-	payment.TypeWxpay:     {"privatekey": {}, "apiv3key": {}, "publickey": {}, "appid": {}, "mpappid": {}, "mchid": {}, "publickeyid": {}, "certserial": {}},
-	payment.TypeStripe:    {"secretkey": {}, "webhooksecret": {}, "currency": {}},
-	payment.TypeAirwallex: {"clientid": {}, "apikey": {}, "webhooksecret": {}, "apibase": {}, "accountid": {}, "currency": {}},
+	payment.TypeBinancePay: {"apikey": {}, "secretkey": {}, "receiverid": {}, "currency": {}, "receivelink": {}},
+	payment.TypeOKXPay:     {"apikey": {}, "secretkey": {}, "passphrase": {}, "receiverid": {}, "currency": {}},
+	payment.TypeBEpusdt:    {"apitoken": {}, "apibase": {}, "currency": {}, "mode": {}},
+	payment.TypeEasyPay:    {"pkey": {}, "pid": {}},
+	payment.TypeAlipay:     {"privatekey": {}, "publickey": {}, "alipaypublickey": {}, "appid": {}},
+	payment.TypeWxpay:      {"privatekey": {}, "apiv3key": {}, "publickey": {}, "appid": {}, "mpappid": {}, "mchid": {}, "publickeyid": {}, "certserial": {}},
+	payment.TypeStripe:     {"secretkey": {}, "webhooksecret": {}, "currency": {}},
+	payment.TypeAirwallex:  {"clientid": {}, "apikey": {}, "webhooksecret": {}, "apibase": {}, "accountid": {}, "currency": {}},
+}
+
+// providerClearableSensitiveConfigFields lists secrets that administrators can
+// explicitly remove. Empty sensitive values otherwise mean "keep existing".
+var providerClearableSensitiveConfigFields = map[string]map[string]struct{}{
+	payment.TypeBinancePay: {"proxyurl": {}},
+	payment.TypeOKXPay:     {"proxyurl": {}},
 }
 
 func isSensitiveProviderConfigField(providerKey, fieldName string) bool {
@@ -165,7 +217,32 @@ func (s *PaymentConfigService) countPendingOrders(ctx context.Context, providerI
 	return s.entClient.PaymentOrder.Query().
 		Where(
 			paymentorder.ProviderInstanceIDEQ(strconv.FormatInt(providerInstanceID, 10)),
-			paymentorder.StatusIn(pendingOrderStatuses...),
+			paymentorder.Or(
+				paymentorder.StatusIn(pendingOrderStatuses...),
+				paymentorder.And(
+					paymentorder.ProviderKeyIn(payment.TypeBinancePay, payment.TypeOKXPay),
+					paymentorder.StatusIn(OrderStatusExpired, OrderStatusCancelled),
+					paymentorder.CreatedAtGTE(time.Now().Add(-23*time.Hour)),
+				),
+				// Keep the original EasyPay instance while confirmation is
+				// recoverable; deleting it would strand a paid expired order.
+				paymentorder.And(
+					paymentorder.ProviderKeyEQ(payment.TypeEasyPay),
+					paymentorder.StatusEQ(OrderStatusExpired),
+					paymentorder.ExpiresAtGTE(time.Now().Add(-easyPayOrderRecoveryWindow)),
+				),
+				// An expired embedded order can still discover a transfer during
+				// historical scanning. Keep its original provider available for
+				// callback verification and active reconciliation in that window.
+				paymentorder.And(
+					paymentorder.ProviderKeyEQ(payment.TypeBEpusdt),
+					paymentorder.StatusEQ(payment.OrderStatusExpired),
+					paymentorder.UpdatedAtGTE(time.Now().Add(-bepusdtOrderRecoveryWindow)),
+					func(selector *sql.Selector) {
+						selector.Where(sqljson.ValueEQ(selector.C(paymentorder.FieldProviderSnapshot), "embedded", sqljson.Path("collection_mode")))
+					},
+				),
+			),
 		).Count(ctx)
 }
 
@@ -178,12 +255,27 @@ func (s *PaymentConfigService) countPendingOrdersByPlan(ctx context.Context, pla
 }
 
 var validProviderKeys = map[string]bool{
-	payment.TypeEasyPay: true, payment.TypeAlipay: true, payment.TypeWxpay: true, payment.TypeStripe: true, payment.TypeAirwallex: true,
+	payment.TypeBinancePay: true,
+	payment.TypeOKXPay:     true,
+	payment.TypeBEpusdt:    true,
+	payment.TypeEasyPay:    true, payment.TypeAlipay: true, payment.TypeWxpay: true, payment.TypeStripe: true, payment.TypeAirwallex: true,
 }
 
 func (s *PaymentConfigService) CreateProviderInstance(ctx context.Context, req CreateProviderInstanceRequest) (*dbent.PaymentProviderInstance, error) {
+	if req.ProviderKey == payment.TypeBinancePay || req.ProviderKey == payment.TypeOKXPay {
+		req.RefundEnabled, req.AllowUserRefund = false, false
+	}
+	if req.ProviderKey == payment.TypeBEpusdt && (req.RefundEnabled || req.AllowUserRefund) {
+		return nil, infraerrors.BadRequest("VALIDATION_ERROR", "bepusdt refunds are not supported")
+	}
 	typesStr := joinTypes(req.SupportedTypes)
 	if err := validateProviderRequest(req.ProviderKey, req.Name, typesStr); err != nil {
+		return nil, err
+	}
+	if err := validateProviderFeeRate(req.FeeRate); err != nil {
+		return nil, err
+	}
+	if err := validateProviderMethodFeeRates(req.ProviderKey, typesStr, req.MethodFeeRates); err != nil {
 		return nil, err
 	}
 	if req.ProviderKey == payment.TypeEasyPay {
@@ -204,12 +296,22 @@ func (s *PaymentConfigService) CreateProviderInstance(ctx context.Context, req C
 		return nil, err
 	}
 	allowUserRefund := req.AllowUserRefund && req.RefundEnabled
-	return s.entClient.PaymentProviderInstance.Create().
+	methodFees := map[string]float64(req.MethodFeeRates)
+	if methodFees == nil {
+		methodFees = map[string]float64{}
+	}
+	created, err := s.entClient.PaymentProviderInstance.Create().
+		SetNillableFeeRate(req.FeeRate).SetMethodFeeRates(methodFees).
 		SetProviderKey(req.ProviderKey).SetName(req.Name).SetConfig(enc).
 		SetSupportedTypes(typesStr).SetEnabled(req.Enabled).SetPaymentMode(req.PaymentMode).
 		SetSortOrder(req.SortOrder).SetLimits(req.Limits).SetRefundEnabled(req.RefundEnabled).
 		SetAllowUserRefund(allowUserRefund).
 		Save(ctx)
+	if err != nil {
+		return nil, err
+	}
+	normalizeProviderInstanceFees(created)
+	return created, nil
 }
 
 func validateProviderRequest(providerKey, name, supportedTypes string) error {
@@ -218,6 +320,27 @@ func validateProviderRequest(providerKey, name, supportedTypes string) error {
 	}
 	if !validProviderKeys[providerKey] {
 		return infraerrors.BadRequest("VALIDATION_ERROR", fmt.Sprintf("invalid provider key: %s", providerKey))
+	}
+	if providerKey == payment.TypeBEpusdt {
+		for _, method := range splitTypes(supportedTypes) {
+			if !payment.IsBEpusdtTradeType(method) {
+				return infraerrors.BadRequest("VALIDATION_ERROR", fmt.Sprintf("unsupported bepusdt payment network: %s", method))
+			}
+		}
+	}
+	if providerKey == payment.TypeBinancePay {
+		for _, method := range splitTypes(supportedTypes) {
+			if method != payment.TypeBinancePay {
+				return infraerrors.BadRequest("VALIDATION_ERROR", "Binance UID only supports binance_pay")
+			}
+		}
+	}
+	if providerKey == payment.TypeOKXPay {
+		for _, method := range splitTypes(supportedTypes) {
+			if method != payment.TypeOKXPay {
+				return infraerrors.BadRequest("VALIDATION_ERROR", "OKX UID only supports okx_pay")
+			}
+		}
 	}
 	// supported_types can be empty (provider accepts no payment types until configured)
 	return nil
@@ -293,6 +416,39 @@ func (s *PaymentConfigService) UpdateProviderInstance(ctx context.Context, id in
 	if err != nil {
 		return nil, fmt.Errorf("load provider instance: %w", err)
 	}
+	if current.ProviderKey == payment.TypeOKXPay {
+		return s.updateOKXProviderInstance(ctx, id, req)
+	}
+	if current.ProviderKey != payment.TypeBinancePay {
+		return s.updateProviderInstance(ctx, id, req, current)
+	}
+	tx, err := s.entClient.Tx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockBinanceProviderInstance(ctx, tx, id); err != nil {
+		return nil, err
+	}
+	// Reload after locking: another administrator may have saved while waiting.
+	current, err = tx.PaymentProviderInstance.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	transactional := *s
+	transactional.entClient = tx.Client()
+	updated, err := transactional.updateProviderInstance(ctx, id, req, current)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return updated.Unwrap(), nil
+}
+
+func (s *PaymentConfigService) updateProviderInstance(ctx context.Context, id int64, req UpdateProviderInstanceRequest, current *dbent.PaymentProviderInstance) (*dbent.PaymentProviderInstance, error) {
+	var err error
 	var pendingOrderCount *int
 	getPendingOrderCount := func() (int, error) {
 		if pendingOrderCount != nil {
@@ -312,6 +468,31 @@ func (s *PaymentConfigService) UpdateProviderInstance(ctx context.Context, id in
 	nextSupportedTypes := current.SupportedTypes
 	if req.SupportedTypes != nil {
 		nextSupportedTypes = joinTypes(req.SupportedTypes)
+	}
+	if req.FeeRate.Set {
+		if err := validateProviderFeeRate(req.FeeRate.Value); err != nil {
+			return nil, err
+		}
+	}
+	if req.MethodFeeRates != nil {
+		if err := validateProviderMethodFeeRatesUpdate(current.ProviderKey, nextSupportedTypes, req.MethodFeeRates, current.MethodFeeRates); err != nil {
+			return nil, err
+		}
+	}
+	if current.ProviderKey == payment.TypeBinancePay || current.ProviderKey == payment.TypeOKXPay {
+		disabled := false
+		req.RefundEnabled, req.AllowUserRefund = &disabled, &disabled
+		if err := validateProviderRequest(current.ProviderKey, current.Name, nextSupportedTypes); err != nil {
+			return nil, err
+		}
+	}
+	if current.ProviderKey == payment.TypeBEpusdt {
+		if err := validateProviderRequest(current.ProviderKey, current.Name, nextSupportedTypes); err != nil {
+			return nil, err
+		}
+		if (req.RefundEnabled != nil && *req.RefundEnabled) || (req.AllowUserRefund != nil && *req.AllowUserRefund) {
+			return nil, infraerrors.BadRequest("VALIDATION_ERROR", "bepusdt refunds are not supported")
+		}
 	}
 	if err := s.validateVisibleMethodEnablementConflicts(ctx, id, current.ProviderKey, nextSupportedTypes, nextEnabled); err != nil {
 		return nil, err
@@ -372,6 +553,16 @@ func (s *PaymentConfigService) UpdateProviderInstance(ctx context.Context, id in
 		}
 	}
 	u := s.entClient.PaymentProviderInstance.UpdateOneID(id)
+	if req.FeeRate.Set {
+		if req.FeeRate.Value == nil {
+			u.ClearFeeRate()
+		} else {
+			u.SetFeeRate(*req.FeeRate.Value)
+		}
+	}
+	if req.MethodFeeRates != nil {
+		u.SetMethodFeeRates(req.MethodFeeRates)
+	}
 	if req.Name != nil {
 		u.SetName(*req.Name)
 	}
@@ -447,7 +638,12 @@ func (s *PaymentConfigService) UpdateProviderInstance(ctx context.Context, id in
 	if req.PaymentMode != nil {
 		u.SetPaymentMode(*req.PaymentMode)
 	}
-	return u.Save(ctx)
+	updated, err := u.Save(ctx)
+	if err != nil {
+		return nil, err
+	}
+	normalizeProviderInstanceFees(updated)
+	return updated, nil
 }
 
 // GetUserRefundEligibleInstanceIDs returns provider instance IDs that allow user refund.
@@ -482,12 +678,21 @@ func (s *PaymentConfigService) mergeConfig(ctx context.Context, id int64, newCon
 	for k, v := range newConfig {
 		// Preserve existing secrets when the client submits an empty value
 		// (admin UI omits the value to indicate "leave unchanged").
-		if v == "" && isSensitiveProviderConfigField(inst.ProviderKey, k) {
+		if v == "" && isSensitiveProviderConfigField(inst.ProviderKey, k) && !isClearableSensitiveProviderConfigField(inst.ProviderKey, k) {
 			continue
 		}
 		existing[k] = v
 	}
 	return existing, nil
+}
+
+func isClearableSensitiveProviderConfigField(providerKey, fieldName string) bool {
+	fields, ok := providerClearableSensitiveConfigFields[providerKey]
+	if !ok {
+		return false
+	}
+	_, found := fields[strings.ToLower(fieldName)]
+	return found
 }
 
 // decryptConfig parses a stored provider config.
@@ -522,6 +727,33 @@ func (s *PaymentConfigService) decryptConfig(stored string) (map[string]string, 
 }
 
 func (s *PaymentConfigService) DeleteProviderInstance(ctx context.Context, id int64) error {
+	current, err := s.entClient.PaymentProviderInstance.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if current.ProviderKey == payment.TypeOKXPay {
+		return s.deleteOKXProviderInstance(ctx, id)
+	}
+	if current.ProviderKey != payment.TypeBinancePay {
+		return s.deleteProviderInstance(ctx, id)
+	}
+	tx, err := s.entClient.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockBinanceProviderInstance(ctx, tx, id); err != nil {
+		return err
+	}
+	transactional := *s
+	transactional.entClient = tx.Client()
+	if err := transactional.deleteProviderInstance(ctx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *PaymentConfigService) deleteProviderInstance(ctx context.Context, id int64) error {
 	count, err := s.countPendingOrders(ctx, id)
 	if err != nil {
 		return fmt.Errorf("check pending orders: %w", err)

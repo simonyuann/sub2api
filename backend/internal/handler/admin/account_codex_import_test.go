@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -142,6 +143,36 @@ func TestNormalizeCodexSessionJSONExtractsCredentialsAndIgnoresSessionToken(t *t
 	}
 	if item.TokenExpiresAt == nil {
 		t.Fatalf("TokenExpiresAt should be parsed from accessToken")
+	}
+}
+
+func TestNormalizeCodexSessionInfoUsesUserInfoAccountIDThenAccessTokenClaim(t *testing.T) {
+	accessToken := buildCodexImportTestJWT(t, time.Now().Add(time.Hour), map[string]any{
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "jwt-account"},
+	})
+	for _, tt := range []struct {
+		name     string
+		userInfo map[string]any
+		wantID   string
+	}{
+		{"user_info account", map[string]any{"chatgpt_account_id": "user-info-account"}, "user-info-account"},
+		{"JWT fallback", map[string]any{}, "jwt-account"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			item, err := normalizeCodexImportEntry(codexImportEntry{Index: 1, Value: map[string]any{
+				"session_info": map[string]any{"access_token": accessToken},
+				"user_info":    tt.userInfo,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := item.Credentials["access_token"]; got != accessToken {
+				t.Fatalf("access_token = %v, want session_info token", got)
+			}
+			if got := item.Credentials["chatgpt_account_id"]; got != tt.wantID {
+				t.Fatalf("chatgpt_account_id = %v, want %s", got, tt.wantID)
+			}
+		})
 	}
 }
 
@@ -1092,4 +1123,85 @@ func buildCodexImportTestJWT(t *testing.T, exp time.Time, extraClaims map[string
 		t.Fatalf("marshal claims: %v", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(headerBytes) + "." + base64.RawURLEncoding.EncodeToString(claimBytes) + "."
+}
+
+func TestImportCodexSessionsSkipExistingPreservesAccount(t *testing.T) {
+	svc := newCodexImportMemoryAdminService(nil)
+	h := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	entries := []codexImportEntry{{Index: 1, Value: buildCodexRefreshImportValue(t, "workspace-1", "user-1", "refresh-new")}}
+	req := CodexSessionImportRequest{SkipDefaultGroupBind: boolPtr(true), UpdateExisting: boolPtr(false), SkipExisting: true}
+	first, err := h.importCodexSessions(context.Background(), req, entries)
+	if err != nil || first.Created != 1 {
+		t.Fatal("initial import did not create an account")
+	}
+	second, err := h.importCodexSessions(context.Background(), req, entries)
+	if err != nil || second.Skipped != 1 || second.Created != 0 || second.Updated != 0 || second.Failed != 0 {
+		t.Fatalf("repeat import counts = created:%d updated:%d skipped:%d failed:%d", second.Created, second.Updated, second.Skipped, second.Failed)
+	}
+	if len(svc.createdAccounts) != 1 || len(svc.updatedAccounts) != 0 {
+		t.Fatal("repeat import modified an account")
+	}
+	// Existing callers can still intentionally create duplicates by omitting skip_existing.
+	req.SkipExisting = false
+	third, err := h.importCodexSessions(context.Background(), req, entries)
+	if err != nil || third.Created != 1 {
+		t.Fatal("legacy create-only behavior changed")
+	}
+}
+
+func TestImportCodexSessionsAdmissionSourceOnlyInitializesNewAccounts(t *testing.T) {
+	for _, source := range []bool{false, true} {
+		svc := newCodexImportMemoryAdminService(nil)
+		h := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		entries := []codexImportEntry{{Index: 1, Value: buildCodexRefreshImportValue(t, "admission-workspace", "admission-user", "test-refresh")}}
+		req := CodexSessionImportRequest{InitializeOpenAITwoFA: source, SkipDefaultGroupBind: boolPtr(true), UpdateExisting: boolPtr(false), SkipExisting: true}
+		first, err := h.importCodexSessions(context.Background(), req, entries)
+		if err != nil || first.Created != 1 {
+			t.Fatal("initial import did not create an account")
+		}
+		want := service.OAuthImportJSON
+		if source {
+			want = service.OAuthImportTwoFA
+		}
+		if svc.createdAccounts[0].OAuthImportSource != want {
+			t.Fatal("2FA source was not forwarded on create")
+		}
+		second, err := h.importCodexSessions(context.Background(), req, entries)
+		if err != nil || second.Skipped != 1 || len(svc.createdAccounts) != 1 || len(svc.updatedAccounts) != 0 {
+			t.Fatal("duplicate import reinitialized the account")
+		}
+	}
+}
+
+func TestImportCodexSessionsPreservesOpenAIProxyConfiguration(t *testing.T) {
+	for _, twoFA := range []bool{false, true} {
+		svc := newCodexImportMemoryAdminService(nil)
+		h := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		proxyID := int64(31)
+		req := CodexSessionImportRequest{ProxyID: &proxyID, InitializeOpenAITwoFA: twoFA, SkipDefaultGroupBind: boolPtr(true), Extra: map[string]any{service.OpenAIProxyModeKey: service.OpenAIProxyModeRequest, service.OpenAIProxyIDsKey: []int64{11, 22}}}
+		entries := []codexImportEntry{{Index: 1, Value: buildCodexRefreshImportValue(t, "proxy-workspace", "proxy-user", "fixture-refresh")}}
+		result, err := h.importCodexSessions(context.Background(), req, entries)
+		if err != nil || result.Created != 1 || result.Failed != 0 {
+			t.Fatalf("create import = %#v, %v", result, err)
+		}
+		created := svc.createdAccounts[0]
+		if created.ProxyID == nil || *created.ProxyID != proxyID {
+			t.Fatal("create lost original single proxy")
+		}
+		if created.Extra[service.OpenAIProxyModeKey] != service.OpenAIProxyModeRequest {
+			t.Fatal("create lost request mode")
+		}
+		account := &service.Account{Extra: created.Extra}
+		if !reflect.DeepEqual(account.OpenAIRequestProxyIDs(), []int64{11, 22}) {
+			t.Fatal("create lost selected group")
+		}
+		result, err = h.importCodexSessions(context.Background(), req, entries)
+		if err != nil || result.Updated != 1 || result.Failed != 0 {
+			t.Fatalf("update import = %#v, %v", result, err)
+		}
+		updated := svc.updatedAccounts[0].input
+		if updated.ProxyID == nil || *updated.ProxyID != proxyID || updated.Extra[service.OpenAIProxyModeKey] != service.OpenAIProxyModeRequest {
+			t.Fatal("update lost proxy configuration")
+		}
+	}
 }

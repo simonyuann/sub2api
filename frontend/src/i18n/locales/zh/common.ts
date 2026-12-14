@@ -1,5 +1,18 @@
 export default {
   common: {
+    retry: '重试',
+    nativeCNPlatformsHint: 'MiMo、Doubao、Hunyuan 支持 API Key 和自定义 Chat Completions 地址。旧账号可在编辑中切换平台，保留模型映射；请核对目标分组。',
+    qwenPlatformHint: 'Qwen 使用 OpenAI 兼容接口，按独立平台统计。已有 OpenAI 账号和分组不会自动迁移。',
+    qwenCache: {
+      title: 'Qwen 缓存与会话',
+      enable: '开启官方 Responses 会话缓存',
+      cacheHint: '启用后使用 Responses 转发并开启上游会话缓存；客户端需通过 previous_response_id 续接。缓存写入可能计费，命中以实际用量为准。关闭后沿用原协议设置。',
+      strict: '严格保持会话粘性',
+      strictHint: '需要稳定的 session_id 或 prompt_cache_key。同一会话固定账号；满载等待，重试失败返回错误，不切到其他渠道。绑定到期后可重新分配。',
+      tokenPlan: '使用 Token Plan 地址',
+      payg: '使用官方按量付费地址',
+      endpointHint: '按钮替换当前接入地址；API Key 必须与套餐地址配套。已有 OpenAI 账号不会自动迁移。'
+    },
     loading: '加载中...',
     submitting: '提交中...',
     justNow: '刚刚',
@@ -24,6 +37,15 @@ export default {
     confirm: '确认',
     reset: '重置',
     search: '搜索',
+    featureSearch: {
+      title: '功能搜索',
+      placeholder: '搜索功能名称或关键词…',
+      resultCount: '{count} 个可用功能',
+      noResults: '未找到匹配功能，请尝试其他名称或关键词',
+      hint: '↑ ↓ 选择 · Enter 打开 · Esc 关闭'
+    },
+    newFeature: '新功能',
+    dismissNewFeature: '隐藏此新功能提示',
     filter: '筛选',
     export: '导出',
     import: '导入',
@@ -40,6 +62,9 @@ export default {
     all: '全部',
     none: '无',
     selectAll: '全选',
+    sort: '排序',
+    sortAscending: '切换为升序',
+    sortDescending: '切换为降序',
     noData: '暂无数据',
     expand: '展开',
     collapse: '收起',
@@ -53,7 +78,10 @@ export default {
     more: '更多',
     close: '关闭',
     toggleMenu: '切换菜单',
+    yesterdaySiteRank: '昨日消费：全站第 {rank} 名',
     userMenu: '用户菜单',
+    userId: '用户 ID',
+    copyUserId: '复制用户 ID：{id}',
     pageNotFound: '页面不存在',
     enabled: '已启用',
     disabled: '已禁用',
@@ -165,6 +193,25 @@ export default {
 
   // Navigation
   nav: {
+    customerSummary: {
+      knownDayBoundary: '自然日 · {timezone} {offset}',
+      title: '账户摘要',
+      balance: '余额',
+      today: '今日已用',
+      usage: '用量',
+      dayBoundary: '服务端统计时区自然日（具体时区未返回）',
+      updated: '摘要更新于 {time}',
+      notLoaded: '摘要尚未加载',
+      refresh: '刷新消费摘要',
+      stale: '保留上次成功结果，待刷新。',
+    },
+    customerWorkspace: '工作台',
+    customerTools: '接入与工具',
+    customerAccount: '充值与账单',
+    customerSupport: '账户与支持',
+    customerConnect: '接入中心',
+    customerBilling: '账单与兑换',
+
     dashboard: '仪表盘',
     announcements: '公告',
     apiKeys: 'API 密钥',
@@ -173,6 +220,7 @@ export default {
     redeem: '兑换',
     affiliate: '邀请返利',
     affiliateManagement: '邀请返利',
+    agentReseller: '代理商分润',
     affiliateInviteRecords: '邀请记录',
     affiliateRebateRecords: '返利记录',
     affiliateTransferRecords: '提取记录',
@@ -211,6 +259,8 @@ export default {
     channelPricing: '渠道定价',
     channelMonitor: '渠道监控',
     channelStatus: '渠道状态',
+    pelicanShowcase: '鹈鹕测智',
+    supportTickets: '网站工单',
     riskControl: '风控中心',
     securityAudit: '安全审计',
     contentModeration: '内容审计',
@@ -250,11 +300,11 @@ export default {
     loginFailed: '登录失败，请检查您的凭据后重试。',
     errors: {
       USER_NOT_ACTIVE: '账号已被禁用',
-      EMAIL_BLOCKED: '该邮箱不允许注册，请更换其他邮箱。',
     },
     registrationFailed: '注册失败，请重试。',
     emailDomainRegistrationLimit:
       '该邮箱域名无法注册新账户。请使用主流邮箱注册；如需使用企业邮箱，请联系客服添加域名白名单。',
+    emailAliasNotAllowed: '不支持使用邮箱别名注册，请去掉 Gmail 用户名中的点号、+标签或域名末尾的点号后重试。',
     emailSuffixNotAllowed: '该邮箱域名不在允许注册范围内。',
     emailSuffixNotAllowedWithAllowed: '该邮箱域名不被允许。可用域名：{suffixes}',
     emailSuffixAllowedMore: '等 {count} 项',
@@ -319,6 +369,13 @@ export default {
       completeRegistration: '完成注册',
       completing: '正在完成注册...',
       completeRegistrationFailed: '注册失败，请检查邀请码后重试。'
+    },
+    qq: {
+      signIn: '使用 QQ 登录',
+      callbackTitle: '正在完成 QQ 登录',
+      callbackProcessing: '正在验证 QQ 登录信息，请稍候…',
+      callbackHint: '如果页面未自动跳转，请返回登录页重试。',
+      callbackMissingToken: '登录凭证缺失，请重新使用 QQ 登录。',
     },
     dingtalk: {
       signIn: '钉钉登录',
@@ -395,6 +452,7 @@ export default {
       wechatNotConfigured: '微信登录尚未配置。'
     },
     linuxdoCallbackPageTitle: 'LinuxDo 登录回调',
+    qqCallbackPageTitle: 'QQ 登录回调',
     dingtalkCallbackPageTitle: '钉钉登录回调',
     dingtalkProviderName: '钉钉',
     oidcCallbackPageTitle: 'OIDC 登录回调',
@@ -436,6 +494,7 @@ export default {
     newPasswordPlaceholder: '输入新密码',
     confirmPassword: '确认密码',
     confirmPasswordPlaceholder: '再次输入新密码',
+    confirmRegisterPasswordPlaceholder: '再次输入密码',
     confirmPasswordRequired: '请确认您的密码',
     passwordsDoNotMatch: '两次输入的密码不一致',
     resetPassword: '重置密码',

@@ -1,3 +1,4 @@
+import type { PlazaCurrencySettings } from '@/api/modelPlaza';
 /**
  * Admin Settings API endpoints
  * Handles system settings management for administrators
@@ -13,6 +14,7 @@ import type {
   NotifyEmailEntry,
 } from "@/types";
 import type { RechargeBonusTier } from "@/utils/rechargeBonus";
+import type { SupportTicketConfig } from "@/api/supportTickets";
 
 export interface DefaultSubscriptionSetting {
   group_id: number;
@@ -22,6 +24,7 @@ export interface DefaultSubscriptionSetting {
 // ── 平台限额类型 ──────────────────────────────────────────────────
 /** 可设置默认限额的平台：平台清单中的全部具体平台（与后端 AllowedQuotaPlatforms 同源）。 */
 export type PlatformType = AccountPlatform
+export const QUOTA_PLATFORMS = listPlatformIds()
 export type QuotaWindowType = "daily" | "weekly" | "monthly"
 
 /** 单平台三档限额；null = 不限制，undefined = 未填（等价 null） */
@@ -31,9 +34,13 @@ export interface PlatformQuotaLimits {
   monthly: number | null
 }
 
-/** 全平台默认限额 map（key = PlatformType） */
-export type DefaultPlatformQuotasMap = Partial<Record<PlatformType, PlatformQuotaLimits>>
-
+/**
+ * 全平台默认限额 map（key = PlatformType）。
+ * 可能额外含后端新加、前端尚未收录的平台 key：整体替换语义下 normalize/sanitize
+ * 必须原样保留这些 key，否则一次保存就会静默删除该平台的默认配额。
+ */
+export type DefaultPlatformQuotasMap = Partial<Record<PlatformType, PlatformQuotaLimits>> &
+  Record<string, PlatformQuotaLimits | undefined>
 
 export type SchedulingThresholdPlatformType =
   | "openai"
@@ -44,12 +51,14 @@ export type SchedulingThresholdPlatformType =
   | "minimax"
   | "opencode_go"
   | "command_code"
+  | "mistral"
   | "ollama_cloud"
 
 export type AccountSchedulingThresholdsMap = Record<SchedulingThresholdPlatformType, number>
 
 // 与后端 AllowedSchedulingThresholdPlatforms 保持一致（deepseek 为余额型，
-// 走余额检测而非用量阈值；minimax Coding/Token Plan、OpenCode GO 与 Command Code 有滚动窗口；
+// 走余额检测而非用量阈值；minimax Coding/Token Plan、OpenCode GO、Command Code 与 Mistral 有滚动/月度窗口）。
+// 走余额检测而非用量阈值；minimax Coding/Token Plan 与 OpenCode GO 有滚动窗口；
 // ollama_cloud 仅 legacy 账号有 5h/7d 滚动窗口，credits 型月度信用池无窗口不停调）。
 export const SCHEDULING_THRESHOLD_PLATFORMS: SchedulingThresholdPlatformType[] = [
   "openai",
@@ -60,6 +69,7 @@ export const SCHEDULING_THRESHOLD_PLATFORMS: SchedulingThresholdPlatformType[] =
   "minimax",
   "opencode_go",
   "command_code",
+  "mistral",
   "ollama_cloud",
 ]
 
@@ -82,7 +92,7 @@ export function sanitizeAccountSchedulingThresholdsMap(
   return normalizeAccountSchedulingThresholdsMap(input)
 }
 
-/** 归一化为全部平台 × 3 窗口（缺失填 null），供模板非空绑定；保留输入中的未知平台 key */
+/** 归一化为全平台 × 3 窗口（缺失填 null），供模板非空绑定；保留输入中的未知平台 key */
 export function normalizePlatformQuotasMap(input?: DefaultPlatformQuotasMap | null): DefaultPlatformQuotasMap {
   const normalizeOne = (src?: PlatformQuotaLimits): PlatformQuotaLimits => ({
     daily:   typeof src?.daily === "number" ? src.daily : null,
@@ -90,15 +100,14 @@ export function normalizePlatformQuotasMap(input?: DefaultPlatformQuotasMap | nu
     monthly: typeof src?.monthly === "number" ? src.monthly : null,
   })
   const result: DefaultPlatformQuotasMap = {}
-  const platforms = listPlatformIds()
-  for (const p of platforms) {
+  for (const p of listPlatformIds()) {
     result[p] = normalizeOne(input?.[p])
   }
   // 稳健性护栏：后端新加、前端尚未收录的平台 key 原样保留（整体替换语义下
   // 丢弃 = 静默删除该平台的默认配额）。
   if (input) {
     for (const [key, value] of Object.entries(input)) {
-      if (!platforms.includes(key)) {
+      if (!(listPlatformIds() as readonly string[]).includes(key)) {
         result[key] = normalizeOne(value)
       }
     }
@@ -106,20 +115,19 @@ export function normalizePlatformQuotasMap(input?: DefaultPlatformQuotasMap | nu
   return result
 }
 
-/** 提交前清洗：非有限数/负数/空字符串 → null（保留 0 = 显式禁用），返回全部平台嵌套 map；保留未知平台 key */
+/** 提交前清洗：非有限数/负数/空字符串 → null（保留 0 = 显式禁用），返回全平台嵌套 map；保留未知平台 key */
 export function sanitizePlatformQuotasMap(input?: DefaultPlatformQuotasMap | null): DefaultPlatformQuotasMap {
   const clean = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null)
   const sanitizeOne = (src?: PlatformQuotaLimits): PlatformQuotaLimits => ({
     daily: clean(src?.daily), weekly: clean(src?.weekly), monthly: clean(src?.monthly),
   })
   const result: DefaultPlatformQuotasMap = {}
-  const platforms = listPlatformIds()
-  for (const p of platforms) {
+  for (const p of listPlatformIds()) {
     result[p] = sanitizeOne(input?.[p])
   }
   if (input) {
     for (const [key, value] of Object.entries(input)) {
-      if (!platforms.includes(key)) {
+      if (!(listPlatformIds() as readonly string[]).includes(key)) {
         result[key] = sanitizeOne(value)
       }
     }
@@ -426,10 +434,17 @@ export function deriveWeChatConnectStoredMode(
  * System settings interface
  */
 export interface SystemSettings {
+	excel_bps_enabled: boolean;
+	prism_browser_enabled: boolean;
+	prism_browser_base_url: string;
+	prism_browser_api_key_configured: boolean;
   // Registration settings
   registration_enabled: boolean;
+  login_rate_limit_enabled: boolean;
+  registration_ip_limit_enabled: boolean;
   email_verify_enabled: boolean;
   registration_email_suffix_whitelist: string[];
+  registration_email_alias_block_enabled: boolean;
   registration_email_domain_quota_enabled: boolean;
   promo_code_enabled: boolean;
   password_reset_enabled: boolean;
@@ -526,6 +541,8 @@ export interface SystemSettings {
   smtp_from_email: string;
   smtp_from_name: string;
   smtp_use_tls: boolean;
+  email_provider: "smtp" | "resend";
+  resend_api_key_configured: boolean;
   // Cloudflare Turnstile settings
   turnstile_enabled: boolean;
   turnstile_site_key: string;
@@ -550,6 +567,12 @@ export interface SystemSettings {
   linuxdo_connect_client_id: string;
   linuxdo_connect_client_secret_configured: boolean;
   linuxdo_connect_redirect_url: string;
+
+  // QQ Connect OAuth settings
+  qq_connect_enabled: boolean;
+  qq_connect_app_id: string;
+  qq_connect_app_key_configured: boolean;
+  qq_connect_redirect_url: string;
 
   // DingTalk Connect OAuth settings
   dingtalk_connect_enabled: boolean;
@@ -630,6 +653,9 @@ export interface SystemSettings {
   grok_default_text_model: string;
   grok_cross_client_model_map_enabled: boolean;
   grok_default_base_url_mode: string;
+  grok_video_source_url_enabled: boolean;
+  openai_409_omit_encrypted_history_enabled: boolean;
+  openai_400_omit_encrypted_history_enabled: boolean;
 
   // Per-platform account auto-pause thresholds (100 = disabled)
   account_scheduling_thresholds: AccountSchedulingThresholdsMap;
@@ -645,6 +671,8 @@ export interface SystemSettings {
   ops_metrics_interval_seconds: number;
 
   // Claude Code version check
+  balance_merge_settlement_enabled: boolean;
+  balance_merge_settlement_user_ids: number[];
   min_claude_code_version: string;
   max_claude_code_version: string;
 
@@ -667,6 +695,18 @@ export interface SystemSettings {
   openai_codex_client_version: string;
   openai_codex_client_version_synced: string;
   openai_codex_version_auto_sync_enabled: boolean;
+  openai_request_timezone_enabled: boolean;
+  openai_request_timezone_auto: boolean;
+  openai_codex_ticket_enabled: boolean;
+  openai_codex_ticket_fail_closed: boolean;
+  openai_codex_ticket_strategy?: 'fixed' | 'standby';
+  openai_codex_ticket_harvest_scope?: { mode: 'all' | 'selected' | 'selected_accounts'; group_ids: number[]; account_policy: 'schedulable_only' | 'prioritize_schedulable' };
+  openai_codex_ticket_strict_response?: boolean;
+  openai_codex_ticket_candy_observation?: boolean;
+  openai_codex_ticket_harvest_proxy_url: string;
+  openai_codex_ticket_static_proxy_url?: string;
+  openai_codex_ticket_harvest_proxy_configured: boolean;
+  openai_codex_ticket_models: string[];
   claude_code_client_version: string;
   claude_code_client_version_synced: string;
   claude_code_version_auto_sync_enabled: boolean;
@@ -687,6 +727,7 @@ export interface SystemSettings {
   cyber_policy_user_allowlist: string;
   cyber_session_block_enabled: boolean;
   cyber_session_block_ttl_seconds: number;
+  cyber_session_identity_strict_enabled: boolean;
 
   payment_min_amount: number;
   payment_max_amount: number;
@@ -756,7 +797,7 @@ export interface SystemSettings {
 
   // Channel Monitor feature switch
   channel_monitor_enabled: boolean;
-  channel_monitor_mode?: 'v1' | 'v2';
+  channel_monitor_mode?: 'v1' | 'v2' | 'v3';
   channel_monitor_default_interval_seconds: number;
   channel_monitor_hide_throughput?: boolean;
   channel_monitor_show_quota?: boolean;
@@ -765,29 +806,72 @@ export interface SystemSettings {
   // Available Channels feature switch
   available_channels_enabled: boolean;
 
+  // The Pelican showcase settings are edited on the Smart Ops page (api/admin/pelicanTests).
+
   // Subscription feature switch (user sidebar "My Subscriptions" entry)
   subscription_enabled: boolean;
+  api_key_multi_group_enabled?: boolean;
+  api_key_group_quality_routing_enabled?: boolean;
 
   // Model Plaza feature switches + description
   model_plaza_enabled: boolean;
   model_plaza_require_auth: boolean;
   model_plaza_description: string;
+  model_plaza_usd_to_cny_rate?: number;
+  model_plaza_currency?: PlazaCurrencySettings;
   plugin_management_enabled: boolean;
+
+  // Support tickets (网站工单) switch + form config
+  support_ticket_enabled: boolean;
+  support_ticket_config: SupportTicketConfig;
 
   // Affiliate (邀请返利) feature switch
   affiliate_enabled: boolean;
+  agent_reseller_enabled: boolean
 
   // OpenAI fast/flex policy
   openai_fast_policy_settings?: OpenAIFastPolicySettings;
 
   // Allow user view error requests
+  error_requests_balance_mode: 'hide' | 'collapse';
   allow_user_view_error_requests: boolean;
+  usage_show_long_context_badge: boolean;
+  usage_show_cache_rate: boolean;
+  usage_show_cache_rate_to_users: boolean;
+  usage_show_upstream_response_model_to_users: boolean;
+  smart_ops_hidden_menu_items: string[];
+  request_capture_enabled: boolean;
+  request_capture_quota_mib: number;
+  request_capture_retention_days: number;
+  excel_bps_image_mode: 'relay' | 'native'
+  excel_bps_image_relay_enabled: boolean;
+  excel_bps_image_base_url: string;
+  excel_bps_image_body_limit_mib: number;
+  excel_bps_image_budget_mib: number;
+  excel_bps_image_max_requests: number;
+  excel_bps_image_max_image_mib: number;
+  excel_bps_image_max_images: number;
+  excel_bps_image_limit_policy: "off" | "auto_compact" | "warn";
+  excel_bps_image_warning_remaining: number;
+  excel_bps_image_compact_reserve: number;
+
+  excel_bps_image_max_total_mib: number;
+  excel_bps_image_storage_mib: number;
+  excel_bps_image_storage_entries: number;
+  excel_bps_image_ttl_minutes: number;
 }
 
 export interface UpdateSettingsRequest {
+	excel_bps_enabled?: boolean;
+	prism_browser_enabled?: boolean;
+	prism_browser_base_url?: string;
+	prism_browser_api_key?: string;
   registration_enabled?: boolean;
+  login_rate_limit_enabled?: boolean;
+  registration_ip_limit_enabled?: boolean;
   email_verify_enabled?: boolean;
   registration_email_suffix_whitelist?: string[];
+  registration_email_alias_block_enabled?: boolean;
   registration_email_domain_quota_enabled?: boolean;
   promo_code_enabled?: boolean;
   password_reset_enabled?: boolean;
@@ -877,6 +961,8 @@ export interface UpdateSettingsRequest {
   smtp_from_email?: string;
   smtp_from_name?: string;
   smtp_use_tls?: boolean;
+  email_provider?: "smtp" | "resend";
+  resend_api_key?: string;
   turnstile_enabled?: boolean;
   turnstile_site_key?: string;
   turnstile_secret_key?: string;
@@ -898,6 +984,10 @@ export interface UpdateSettingsRequest {
   linuxdo_connect_client_id?: string;
   linuxdo_connect_client_secret?: string;
   linuxdo_connect_redirect_url?: string;
+  qq_connect_enabled?: boolean;
+  qq_connect_app_id?: string;
+  qq_connect_app_key?: string;
+  qq_connect_redirect_url?: string;
   dingtalk_connect_enabled?: boolean;
   dingtalk_connect_client_id?: string;
   dingtalk_connect_client_secret?: string;
@@ -970,6 +1060,9 @@ export interface UpdateSettingsRequest {
   grok_default_text_model?: string;
   grok_cross_client_model_map_enabled?: boolean;
   grok_default_base_url_mode?: string;
+  grok_video_source_url_enabled?: boolean;
+  openai_409_omit_encrypted_history_enabled?: boolean;
+  openai_400_omit_encrypted_history_enabled?: boolean;
   account_scheduling_thresholds?: AccountSchedulingThresholdsMap;
   enable_identity_patch?: boolean;
   identity_patch_prompt?: string;
@@ -977,6 +1070,8 @@ export interface UpdateSettingsRequest {
   ops_realtime_monitoring_enabled?: boolean;
   ops_query_mode_default?: "auto" | "raw" | "preagg" | string;
   ops_metrics_interval_seconds?: number;
+  balance_merge_settlement_enabled?: boolean;
+  balance_merge_settlement_user_ids?: number[];
   min_claude_code_version?: string;
   max_claude_code_version?: string;
   allow_ungrouped_key_scheduling?: boolean;
@@ -994,6 +1089,17 @@ export interface UpdateSettingsRequest {
   openai_codex_user_agent?: string;
   openai_codex_client_version?: string;
   openai_codex_version_auto_sync_enabled?: boolean;
+  openai_request_timezone_enabled?: boolean;
+  openai_request_timezone_auto?: boolean;
+  openai_codex_ticket_enabled?: boolean;
+  openai_codex_ticket_fail_closed?: boolean;
+  openai_codex_ticket_strategy?: 'fixed' | 'standby';
+  openai_codex_ticket_harvest_scope?: { mode: 'all' | 'selected' | 'selected_accounts'; group_ids: number[]; account_policy: 'schedulable_only' | 'prioritize_schedulable' };
+  openai_codex_ticket_harvest_proxy_url?: string;
+  openai_codex_ticket_use_saved_static_proxy?: boolean;
+  openai_codex_ticket_strict_response?: boolean;
+  openai_codex_ticket_candy_observation?: boolean;
+  openai_codex_ticket_models?: string[];
   claude_code_client_version?: string;
   claude_code_version_auto_sync_enabled?: boolean;
   // codex_cli_only 加固
@@ -1011,6 +1117,7 @@ export interface UpdateSettingsRequest {
   cyber_policy_user_allowlist?: string;
   cyber_session_block_enabled?: boolean;
   cyber_session_block_ttl_seconds?: number;
+  cyber_session_identity_strict_enabled?: boolean;
 
   payment_min_amount?: number;
   payment_max_amount?: number;
@@ -1068,7 +1175,7 @@ export interface UpdateSettingsRequest {
 
   // Channel Monitor feature switch
   channel_monitor_enabled?: boolean;
-  channel_monitor_mode?: 'v1' | 'v2';
+  channel_monitor_mode?: 'v1' | 'v2' | 'v3';
   channel_monitor_default_interval_seconds?: number;
   channel_monitor_hide_throughput?: boolean;
   channel_monitor_show_quota?: boolean;
@@ -1079,20 +1186,54 @@ export interface UpdateSettingsRequest {
 
   // Subscription feature switch
   subscription_enabled?: boolean;
+  api_key_multi_group_enabled?: boolean;
+  api_key_group_quality_routing_enabled?: boolean;
 
   // Model Plaza feature switches + description
   model_plaza_enabled?: boolean;
   model_plaza_require_auth?: boolean;
   model_plaza_description?: string;
+  model_plaza_usd_to_cny_rate?: number;
+  model_plaza_currency?: PlazaCurrencySettings;
   plugin_management_enabled?: boolean;
+
+  // Support tickets (网站工单) switch + form config
+  support_ticket_enabled?: boolean;
+  support_ticket_config?: SupportTicketConfig;
 
   // Affiliate (邀请返利) feature switch
   affiliate_enabled?: boolean;
+  agent_reseller_enabled?: boolean
 
   // OpenAI fast/flex policy
   openai_fast_policy_settings?: OpenAIFastPolicySettings;
 
+  error_requests_balance_mode?: 'hide' | 'collapse';
   allow_user_view_error_requests?: boolean;
+  usage_show_long_context_badge?: boolean;
+  usage_show_cache_rate?: boolean;
+  usage_show_cache_rate_to_users?: boolean;
+  usage_show_upstream_response_model_to_users?: boolean;
+  smart_ops_hidden_menu_items?: string[];
+  request_capture_enabled?: boolean;
+  request_capture_quota_mib?: number;
+  request_capture_retention_days?: number;
+  excel_bps_image_mode?: 'relay' | 'native'
+  excel_bps_image_relay_enabled?: boolean;
+  excel_bps_image_base_url?: string;
+  excel_bps_image_body_limit_mib?: number;
+  excel_bps_image_budget_mib?: number;
+  excel_bps_image_max_requests?: number;
+  excel_bps_image_max_image_mib?: number;
+  excel_bps_image_max_images?: number;
+  excel_bps_image_limit_policy?: "off" | "auto_compact" | "warn";
+  excel_bps_image_warning_remaining?: number;
+  excel_bps_image_compact_reserve?: number;
+
+  excel_bps_image_max_total_mib?: number;
+  excel_bps_image_storage_mib?: number;
+  excel_bps_image_storage_entries?: number;
+  excel_bps_image_ttl_minutes?: number;
 }
 
 /**
@@ -1119,9 +1260,7 @@ export async function updateSettings(
   return data;
 }
 
-/**
- * Test SMTP connection request
- */
+/** Test SMTP connection request. Resend is validated by the test-email send action. */
 export interface TestSmtpRequest {
   smtp_host: string;
   smtp_port: number;
@@ -1150,6 +1289,8 @@ export async function testSmtpConnection(
  */
 export interface SendTestEmailRequest {
   email: string;
+  email_provider?: "smtp" | "resend";
+  resend_api_key?: string;
   smtp_host: string;
   smtp_port: number;
   smtp_username: string;
@@ -1382,35 +1523,6 @@ export interface PanelRateLimitSettings {
   public_ip_rpm: number;
 }
 
-/** Exact registration email blacklist (matched by inbox identity). */
-export interface RegistrationEmailBlacklist {
-  emails: string[];
-  max: number;
-}
-
-export interface UpdateRegistrationEmailBlacklistResponse extends RegistrationEmailBlacklist {
-  /** Entries not present in the previously saved list. */
-  added: string[];
-}
-
-export async function getRegistrationEmailBlacklist(): Promise<RegistrationEmailBlacklist> {
-  const { data } = await apiClient.get<RegistrationEmailBlacklist>(
-    "/admin/settings/registration-email-blacklist",
-  );
-  return data;
-}
-
-/** Replace the whole exact email blacklist; an empty array clears it. */
-export async function updateRegistrationEmailBlacklist(
-  emails: string[],
-): Promise<UpdateRegistrationEmailBlacklistResponse> {
-  const { data } = await apiClient.put<UpdateRegistrationEmailBlacklistResponse>(
-    "/admin/settings/registration-email-blacklist",
-    { emails },
-  );
-  return data;
-}
-
 export async function getPanelRateLimitSettings(): Promise<PanelRateLimitSettings> {
   const { data } = await apiClient.get<PanelRateLimitSettings>(
     "/admin/settings/panel-rate-limit",
@@ -1462,6 +1574,53 @@ export async function updateStreamTimeoutSettings(
 ): Promise<StreamTimeoutSettings> {
   const { data } = await apiClient.put<StreamTimeoutSettings>(
     "/admin/settings/stream-timeout",
+    settings,
+  );
+  return data;
+}
+
+// ==================== OpenAI Response Header Timeout ====================
+
+export interface OpenAIResponseHeaderTimeoutSettings {
+  enabled: boolean;
+  seconds: number;
+  image_group_ids: number[];
+  image_seconds: number;
+}
+
+export async function getOpenAIResponseHeaderTimeoutSettings(): Promise<OpenAIResponseHeaderTimeoutSettings> {
+  const { data } = await apiClient.get<OpenAIResponseHeaderTimeoutSettings>(
+    "/admin/settings/openai-response-header-timeout",
+  );
+  return data;
+}
+
+export async function updateOpenAIResponseHeaderTimeoutSettings(
+  settings: OpenAIResponseHeaderTimeoutSettings,
+): Promise<OpenAIResponseHeaderTimeoutSettings> {
+  const { data } = await apiClient.put<OpenAIResponseHeaderTimeoutSettings>(
+    "/admin/settings/openai-response-header-timeout",
+    settings,
+  );
+  return data;
+}
+
+export interface AccountPerformanceSettings {
+  window_minutes: number;
+}
+
+export async function getAccountPerformanceSettings(): Promise<AccountPerformanceSettings> {
+  const { data } = await apiClient.get<AccountPerformanceSettings>(
+    "/admin/settings/account-performance",
+  );
+  return data;
+}
+
+export async function updateAccountPerformanceSettings(
+  settings: AccountPerformanceSettings,
+): Promise<AccountPerformanceSettings> {
+  const { data } = await apiClient.put<AccountPerformanceSettings>(
+    "/admin/settings/account-performance",
     settings,
   );
   return data;
@@ -1581,7 +1740,7 @@ export async function updateBetaPolicySettings(
 // --- Web Search Emulation Config ---
 
 export interface WebSearchProviderConfig {
-  type: "brave" | "tavily" | "exa";
+  type: "brave" | "tavily" | "deepseek" | "exa";
   api_key: string;
   api_key_configured: boolean;
   quota_limit: number | null;
@@ -1655,12 +1814,14 @@ export const settingsAPI = {
   updateOverloadCooldownSettings,
   getRateLimit429CooldownSettings,
   updateRateLimit429CooldownSettings,
-  getRegistrationEmailBlacklist,
-  updateRegistrationEmailBlacklist,
   getPanelRateLimitSettings,
   updatePanelRateLimitSettings,
   getStreamTimeoutSettings,
   updateStreamTimeoutSettings,
+  getOpenAIResponseHeaderTimeoutSettings,
+  updateOpenAIResponseHeaderTimeoutSettings,
+  getAccountPerformanceSettings,
+  updateAccountPerformanceSettings,
   getRectifierSettings,
   updateRectifierSettings,
   getBetaPolicySettings,

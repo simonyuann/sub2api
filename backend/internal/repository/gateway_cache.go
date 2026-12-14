@@ -53,6 +53,54 @@ func (c *gatewayCache) SetSessionAccountID(ctx context.Context, groupID int64, s
 	return c.rdb.Set(ctx, key, accountID, ttl).Err()
 }
 
+var compareAndSwapSessionAccountScript = redis.NewScript(`
+local current = redis.call('GET', KEYS[1])
+if not current and ARGV[5] == '1' and #KEYS > 1 then
+  current = redis.call('GET', KEYS[2])
+end
+if current then
+  if not string.match(current, '^[1-9]%d*$') then
+    return redis.error_reply('invalid sticky account binding')
+  end
+  if current ~= ARGV[1] and current ~= ARGV[2] then
+    return 0
+  end
+end
+redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+if #KEYS > 1 then
+  if ARGV[6] == '1' then
+    redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[4])
+  else
+    redis.call('DEL', KEYS[2])
+  end
+end
+return 1
+`)
+
+// CompareAndSwapSessionAccountID advances both sticky hash formats atomically.
+// A stale waiter cannot replace a newer binding, and disabling legacy writes
+// removes the old fallback instead of allowing it to revive after primary TTL.
+func (c *gatewayCache) CompareAndSwapSessionAccountID(ctx context.Context, groupID int64, swap service.SessionAccountBindingSwap) (bool, error) {
+	if strings.TrimSpace(swap.SessionHash) == "" || swap.AccountID <= 0 || swap.ExpectedAccountID < 0 || swap.TTL.Milliseconds() <= 0 ||
+		(swap.WriteLegacy && swap.LegacySessionHash != "" && swap.LegacyTTL.Milliseconds() <= 0) {
+		return false, errors.New("invalid sticky account binding swap")
+	}
+	keys := []string{buildSessionKey(groupID, swap.SessionHash)}
+	if swap.LegacySessionHash != "" && swap.LegacySessionHash != swap.SessionHash {
+		keys = append(keys, buildSessionKey(groupID, swap.LegacySessionHash))
+	}
+	flag := func(enabled bool) string {
+		if enabled {
+			return "1"
+		}
+		return "0"
+	}
+	result, err := compareAndSwapSessionAccountScript.Run(ctx, c.rdb, keys,
+		swap.ExpectedAccountID, swap.AccountID, swap.TTL.Milliseconds(), swap.LegacyTTL.Milliseconds(),
+		flag(swap.ReadLegacy), flag(swap.WriteLegacy)).Int()
+	return result == 1, err
+}
+
 func (c *gatewayCache) RefreshSessionTTL(ctx context.Context, groupID int64, sessionHash string, ttl time.Duration) error {
 	key := buildSessionKey(groupID, sessionHash)
 	return c.rdb.Expire(ctx, key, ttl).Err()
@@ -68,6 +116,97 @@ func (c *gatewayCache) RefreshSessionTTL(ctx context.Context, groupID int64, ses
 func (c *gatewayCache) DeleteSessionAccountID(ctx context.Context, groupID int64, sessionHash string) error {
 	key := buildSessionKey(groupID, sessionHash)
 	return c.rdb.Del(ctx, key).Err()
+}
+
+// scanOpenAISessionBindings returns only session-hash -> account bindings.
+// Response continuation (openai:response:*) and response-owner
+// (openai:http-response-owner:*) entries are ownership state, not sticky
+// routing, and must survive an operator-triggered session rebalance.
+func (c *gatewayCache) scanOpenAISessionBindings(ctx context.Context, groupID int64) (map[string]int64, error) {
+	prefix := fmt.Sprintf("%s%d:openai:", stickySessionPrefix, groupID)
+	pattern := prefix + "*"
+	keys := make([]string, 0, 256)
+	var cursor uint64
+	for {
+		batch, next, err := c.rdb.Scan(ctx, cursor, pattern, 500).Result()
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range batch {
+			if !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			suffix := strings.TrimPrefix(key, prefix)
+			if strings.HasPrefix(suffix, "response:") || strings.HasPrefix(suffix, "http-response-owner:") {
+				continue
+			}
+			keys = append(keys, key)
+		}
+		cursor = next
+		if cursor == 0 {
+			break
+		}
+	}
+	out := make(map[string]int64, len(keys))
+	for start := 0; start < len(keys); start += 200 {
+		end := min(start+200, len(keys))
+		values, err := c.rdb.MGet(ctx, keys[start:end]...).Result()
+		if err != nil {
+			return nil, err
+		}
+		for index, value := range values {
+			text, ok := value.(string)
+			if !ok {
+				continue
+			}
+			accountID, err := strconv.ParseInt(text, 10, 64)
+			if err != nil || accountID <= 0 {
+				continue
+			}
+			out[keys[start+index]] = accountID
+		}
+	}
+	return out, nil
+}
+
+func (c *gatewayCache) CountStickySessionBindings(ctx context.Context, groupID int64) (map[int64]int, error) {
+	bindings, err := c.scanOpenAISessionBindings(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	counts := make(map[int64]int, len(bindings))
+	for _, accountID := range bindings {
+		counts[accountID]++
+	}
+	return counts, nil
+}
+
+func (c *gatewayCache) ClearStickySessionBindings(ctx context.Context, groupID int64, accountIDs map[int64]struct{}) (int, error) {
+	bindings, err := c.scanOpenAISessionBindings(ctx, groupID)
+	if err != nil {
+		return 0, err
+	}
+	keys := make([]string, 0, len(bindings))
+	for key, accountID := range bindings {
+		// nil means "all bindings"; an explicit empty map means "none".
+		if accountIDs == nil {
+			keys = append(keys, key)
+			continue
+		}
+		if _, ok := accountIDs[accountID]; ok {
+			keys = append(keys, key)
+		}
+	}
+	deleted := 0
+	for start := 0; start < len(keys); start += 200 {
+		end := min(start+200, len(keys))
+		count, err := c.rdb.Del(ctx, keys[start:end]...).Result()
+		if err != nil {
+			return deleted, err
+		}
+		deleted += int(count)
+	}
+	return deleted, nil
 }
 
 // compareAndBindStickySessionScript writes the served account unless another
@@ -356,21 +495,15 @@ func (c *gatewayCache) GetReasoningContent(ctx context.Context, itemID string) (
 }
 
 const (
-	cyberSessionBlockPrefix             = "cyber_session_block:"
-	cyberSessionScopePrefix             = "cyber_session_scope:"
-	cyberSessionTranscriptLengthsPrefix = "cyber_session_transcript_lengths:"
-	cyberSessionRedisCommandMaxKeys     = 128
+	cyberSessionBlockPrefix         = "cyber_session_block:"
+	cyberSessionScopePrefix         = "cyber_session_scope:"
+	cyberSessionRedisCommandMaxKeys = 128
 )
 
-func cyberSessionTranscriptLengthsKey(apiKeyID int64) string {
-	return cyberSessionTranscriptLengthsPrefix + strconv.FormatInt(apiKeyID, 10)
-}
-
 // SetCyberSessionBlocked writes exact blocks in bounded transactions. The
-// transcript length index and the coarse scope are activated only after all
-// exact blocks have been stored.
-func (c *gatewayCache) SetCyberSessionBlocked(ctx context.Context, block service.CyberSessionBlock, ttl time.Duration) error {
-	if len(block.Keys) == 0 {
+// coarse scope is activated only after all exact blocks have been stored.
+func (c *gatewayCache) SetCyberSessionBlocked(ctx context.Context, scopeKey string, keys []string, ttl time.Duration) error {
+	if len(keys) == 0 {
 		return nil
 	}
 	exactKeys := make([]string, 0, cyberSessionRedisCommandMaxKeys)
@@ -386,7 +519,7 @@ func (c *gatewayCache) SetCyberSessionBlocked(ctx context.Context, block service
 		exactKeys = exactKeys[:0]
 		return err
 	}
-	for _, key := range block.Keys {
+	for _, key := range keys {
 		if key != "" {
 			exactKeys = append(exactKeys, key)
 			if len(exactKeys) == cyberSessionRedisCommandMaxKeys {
@@ -399,53 +532,18 @@ func (c *gatewayCache) SetCyberSessionBlocked(ctx context.Context, block service
 	if err := flush(); err != nil {
 		return err
 	}
-	if block.ScopeKey == "" {
-		return nil
+	if scopeKey != "" {
+		return c.rdb.Set(ctx, cyberSessionScopePrefix+scopeKey, "1", ttl).Err()
 	}
-	pipe := c.rdb.TxPipeline()
-	if len(block.TranscriptLengths) > 0 {
-		lengthsKey := cyberSessionTranscriptLengthsKey(block.APIKeyID)
-		members := make([]any, len(block.TranscriptLengths))
-		for i, length := range block.TranscriptLengths {
-			members[i] = length
-		}
-		pipe.SAdd(ctx, lengthsKey, members...)
-		pipe.Expire(ctx, lengthsKey, ttl)
-	}
-	pipe.Set(ctx, cyberSessionScopePrefix+block.ScopeKey, "1", ttl)
-	_, err := pipe.Exec(ctx)
-	return err
+	return nil
 }
 
-// cyberSessionTranscriptLengthsScript reads the API key's length index only
-// when the source scope is active, keeping inactive sources to one EXISTS.
-var cyberSessionTranscriptLengthsScript = redis.NewScript(`
-	if redis.call('EXISTS', KEYS[1]) == 0 then
-		return {}
-	end
-	return redis.call('SMEMBERS', KEYS[2])
-`)
-
-func (c *gatewayCache) CyberSessionTranscriptLengths(ctx context.Context, apiKeyID int64, scopeKey string) ([]int, error) {
-	if scopeKey == "" {
-		return nil, nil
-	}
-	members, err := cyberSessionTranscriptLengthsScript.Run(ctx, c.rdb, []string{
-		cyberSessionScopePrefix + scopeKey,
-		cyberSessionTranscriptLengthsKey(apiKeyID),
-	}).StringSlice()
+func (c *gatewayCache) IsCyberSessionScopeActive(ctx context.Context, scopeKey string) (bool, error) {
+	n, err := c.rdb.Exists(ctx, cyberSessionScopePrefix+scopeKey).Result()
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	lengths := make([]int, 0, len(members))
-	for _, member := range members {
-		length, err := strconv.Atoi(member)
-		if err != nil {
-			return nil, fmt.Errorf("invalid cyber transcript length %q: %w", member, err)
-		}
-		lengths = append(lengths, length)
-	}
-	return lengths, nil
+	return n > 0, nil
 }
 
 // FindCyberSessionBlocked checks bounded batches in caller order and stops at

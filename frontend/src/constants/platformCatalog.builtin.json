@@ -280,6 +280,98 @@
       }
     },
     {
+      "id": "mistral",
+      "display_name": "Mistral",
+      "gateway": "openai",
+      "cn_provider": false,
+      "litellm_provider": "mistral",
+      "multi_protocol": {
+        "default_mode": "payg",
+        "routing": "by_inbound",
+        "modes": [
+          {
+            "mode": "payg",
+            "base_urls": {
+              "chat_completions": "https://api.mistral.ai/v1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "qwen",
+      "display_name": "Qwen",
+      "gateway": "openai",
+      "cn_provider": false,
+      "litellm_provider": "dashscope",
+      "multi_protocol": {
+        "default_mode": "payg",
+        "routing": "by_inbound",
+        "modes": [
+          {
+            "mode": "payg",
+            "base_urls": {
+              "chat_completions": "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "mimo",
+      "display_name": "MiMo",
+      "gateway": "openai",
+      "cn_provider": false,
+      "multi_protocol": {
+        "default_mode": "payg",
+        "routing": "by_inbound",
+        "modes": [
+          {
+            "mode": "payg",
+            "base_urls": {
+              "chat_completions": "https://api.xiaomimimo.com/v1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "doubao",
+      "display_name": "Doubao",
+      "gateway": "openai",
+      "cn_provider": false,
+      "multi_protocol": {
+        "default_mode": "payg",
+        "routing": "by_inbound",
+        "modes": [
+          {
+            "mode": "payg",
+            "base_urls": {
+              "chat_completions": "https://ark.cn-beijing.volces.com/api/v3"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "hunyuan",
+      "display_name": "Hunyuan",
+      "gateway": "openai",
+      "cn_provider": false,
+      "multi_protocol": {
+        "default_mode": "payg",
+        "routing": "by_inbound",
+        "modes": [
+          {
+            "mode": "payg",
+            "base_urls": {
+              "chat_completions": "https://api.hunyuan.cloud.tencent.com/v1"
+            }
+          }
+        ]
+      }
+    },
+    {
       "id": "ollama_cloud",
       "display_name": "Ollama Cloud",
       "gateway": "openai",
@@ -323,6 +415,11 @@
     "typesafe",
     "command_code",
     "cline",
+    "mistral",
+    "qwen",
+    "mimo",
+    "doubao",
+    "hunyuan",
     "ollama_cloud"
   ]
 }

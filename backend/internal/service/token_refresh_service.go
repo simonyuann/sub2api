@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -98,6 +100,9 @@ func NewTokenRefreshService(
 	tempUnschedCache TempUnschedCache,
 	grokOAuthServices ...*GrokOAuthService,
 ) *TokenRefreshService {
+	if source, ok := accountRepo.(LatestSchedulerAccountsRepository); ok && schedulerCache != nil {
+		schedulerCache = &codexOrderedSchedulerCache{SchedulerCache: schedulerCache, source: source}
+	}
 	refreshCfg := &config.TokenRefreshConfig{}
 	if cfg != nil {
 		refreshCfg = &cfg.TokenRefresh
@@ -526,13 +531,14 @@ func (s *TokenRefreshService) processRefreshContext(parent context.Context) {
 			break
 		}
 		page, err := pager.ListOAuthRefreshCandidatePage(ctx, OAuthRefreshPageOptions{
-			Platforms:            platforms,
-			AfterID:              afterID,
-			Limit:                pageSize,
-			ActiveOnly:           true,
-			IncludeSetupToken:    true,
-			RequireRefreshToken:  true,
-			ExcludeRetryCooldown: true,
+			Platforms:                      platforms,
+			AfterID:                        afterID,
+			Limit:                          pageSize,
+			ActiveOnly:                     true,
+			IncludeRecoverableAuthFailures: true,
+			IncludeSetupToken:              true,
+			RequireRefreshToken:            true,
+			ExcludeRetryCooldown:           true,
 		})
 		if err != nil {
 			slog.Error("token_refresh.list_accounts_failed", "error", err, "after_id", afterID)
@@ -836,11 +842,14 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 	refreshWindow time.Duration,
 	gate refreshAttemptGate,
 ) error {
+	if openAIRecoverableAuthFailure(account) != nil {
+		return s.refreshRecoverableOpenAIAuth(ctx, account, executor, refreshWindow, gate)
+	}
 	var lastErr error
 	maxRetries := s.maxRetries()
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		if err := ctx.Err(); err != nil {
+		if err := refreshContextErr(ctx); err != nil {
 			return err
 		}
 		releaseAttempt := func() {}
@@ -905,7 +914,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			if releaseRate != nil {
 				releaseRate()
 			}
-			attemptTimedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+			attemptTimedOut := errors.Is(refreshContextErr(attemptCtx), context.DeadlineExceeded) && refreshContextErr(ctx) == nil
 			if err == nil && hasOpenAIRefreshCredentials(attemptedAccount, newCredentials) {
 				var durableAccount *Account
 				durableAccount, credentialsPersisted, err = persistOpenAIRefreshCredentials(attemptCtx, s.accountRepo, attemptedAccount, newCredentials)
@@ -916,16 +925,22 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 						shortCircuit = true
 					}
 				}
-			} else if err == nil && newCredentials != nil && !attemptTimedOut {
+			} else if err == nil && newCredentials != nil && !attemptTimedOut && refreshContextErr(ctx) == nil {
 				newCredentials["_token_version"] = time.Now().UnixMilli()
-				if saveErr := persistAccountCredentials(attemptCtx, s.accountRepo, account, newCredentials); saveErr != nil {
+				current, applied, saveErr := persistOAuthRefreshedCredentials(attemptCtx, s.accountRepo, account, attemptedAccount, newCredentials)
+				if saveErr != nil {
 					err = fmt.Errorf("failed to save credentials: %w", saveErr)
 				} else {
-					credentialsPersisted = true
+					account = current
+					credentialsPersisted = applied
+					if !applied {
+						err = s.refreshPolicy.handleAlreadyRefreshed()
+						shortCircuit = true
+					}
 				}
 			}
 		}
-		attemptTimedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		attemptTimedOut := errors.Is(refreshContextErr(attemptCtx), context.DeadlineExceeded) && refreshContextErr(ctx) == nil
 		cancelAttempt()
 		releaseAttempt()
 		persistedAfterAttemptDeadline := attemptTimedOut && credentialsPersisted && err == nil
@@ -945,7 +960,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		}
 
 		if err == nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
+			if ctxErr := refreshContextErr(ctx); ctxErr != nil {
 				if credentialsPersisted {
 					s.postRefreshStateSyncWithCleanup(ctx, account)
 				}
@@ -962,7 +977,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			s.postRefreshActions(ctx, account)
 			return nil
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := refreshContextErr(ctx); ctxErr != nil {
 			if credentialsPersisted {
 				s.postRefreshStateSyncWithCleanup(ctx, account)
 			}
@@ -1185,27 +1200,9 @@ func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *A
 			s.notifyAccountSchedulingBlockCleared(account.ID)
 		}
 	}
-	// 刷新成功后清除临时不可调度状态（处理 OAuth 401 恢复场景）
-	if account.TempUnschedulableUntil != nil && time.Now().Before(*account.TempUnschedulableUntil) {
-		if clearErr := s.accountRepo.ClearTempUnschedulable(ctx, account.ID); clearErr != nil {
-			slog.Warn("token_refresh.clear_temp_unschedulable_failed",
-				"account_id", account.ID,
-				"error", clearErr,
-			)
-		} else {
-			slog.Info("token_refresh.cleared_temp_unschedulable", "account_id", account.ID)
-			s.notifyAccountSchedulingBlockCleared(account.ID)
-		}
-		// 同步清除 Redis 缓存，避免调度器读到过期的临时不可调度状态
-		if s.tempUnschedCache != nil {
-			if clearErr := s.tempUnschedCache.DeleteTempUnsched(ctx, account.ID); clearErr != nil {
-				slog.Warn("token_refresh.clear_temp_unsched_cache_failed",
-					"account_id", account.ID,
-					"error", clearErr,
-				)
-			}
-		}
-	}
+	// 刷新成功后只清除凭据型 401 临时不可调度状态。Grok 推理 403 等非凭据
+	// 冷却不能被一次 token refresh 意外解除。
+	s.clearRefreshedCredentialCooldown(ctx, account)
 	s.postRefreshStateSync(ctx, account)
 	// OpenAI OAuth: 刷新成功后，检查是否已设置 privacy_mode，未设置则尝试关闭训练数据共享
 	s.ensureOpenAIPrivacy(ctx, account)
@@ -1215,6 +1212,82 @@ func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *A
 	if account != nil && account.Platform == PlatformGrok && accountGrokNeedsReauth(account) {
 		clearGrokNeedsReauthExtra(ctx, s.accountRepo, account.ID)
 	}
+}
+
+// Optional capabilities fail closed for implementations without atomic deletion.
+type refreshCooldownRepository interface {
+	ClearTempUnschedulableIfMatch(context.Context, int64, time.Time, string) (bool, error)
+}
+type refreshCooldownCache interface {
+	DeleteTempUnschedIfMatch(context.Context, int64, *TempUnschedState) error
+}
+
+func (s *TokenRefreshService) clearRefreshedCredentialCooldown(ctx context.Context, account *Account) {
+	if account == nil || account.TempUnschedulableUntil == nil || !time.Now().Before(*account.TempUnschedulableUntil) {
+		return
+	}
+	clearable := isOAuthRefreshClearableTempReason(account.TempUnschedulableReason)
+	if account.Platform == PlatformGrok {
+		clearable = isGrokCredentialUnauthorizedTempReason(account.TempUnschedulableReason)
+	}
+	if !clearable {
+		return
+	}
+	repo, ok := s.accountRepo.(refreshCooldownRepository)
+	if !ok {
+		return
+	}
+	// Snapshot the cache before the database CAS; never delete a newer entry.
+	var cached *TempUnschedState
+	if s.tempUnschedCache != nil {
+		cached, _ = s.tempUnschedCache.GetTempUnsched(ctx, account.ID)
+	}
+	cleared, err := repo.ClearTempUnschedulableIfMatch(ctx, account.ID, *account.TempUnschedulableUntil, account.TempUnschedulableReason)
+	if err != nil {
+		slog.Warn("token_refresh.clear_temp_unschedulable_failed", "account_id", account.ID, "error", err)
+		return
+	}
+	if !cleared {
+		return
+	}
+	if cache, ok := s.tempUnschedCache.(refreshCooldownCache); ok && cached != nil && cached.StatusCode == http.StatusUnauthorized && cached.UntilUnix == account.TempUnschedulableUntil.Unix() {
+		if err := cache.DeleteTempUnschedIfMatch(ctx, account.ID, cached); err != nil {
+			slog.Warn("token_refresh.clear_temp_unsched_cache_failed", "account_id", account.ID, "error", err)
+		}
+	}
+	slog.Info("token_refresh.cleared_temp_unschedulable", "account_id", account.ID)
+	s.notifyAccountSchedulingBlockCleared(account.ID)
+}
+
+func isOAuthRefreshClearableTempReason(reason string) bool {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" {
+		return true
+	}
+	var state TempUnschedState
+	if err := json.Unmarshal([]byte(trimmed), &state); err == nil {
+		return state.StatusCode == http.StatusUnauthorized
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "token") && strings.Contains(lower, "refresh") {
+		return true
+	}
+	if strings.Contains(lower, "unauthorized") || strings.Contains(lower, "oauth") {
+		return true
+	}
+	return false
+}
+
+func isGrokCredentialUnauthorizedTempReason(reason string) bool {
+	reason = strings.TrimSpace(reason)
+	if reason == "grok credentials unauthorized" || reason == "grok oauth token unauthorized" {
+		return true
+	}
+	var state TempUnschedState
+	if err := json.Unmarshal([]byte(reason), &state); err != nil {
+		return false
+	}
+	return state.StatusCode == http.StatusUnauthorized
 }
 
 func (s *TokenRefreshService) postRefreshStateSyncWithCleanup(parent context.Context, account *Account) {
@@ -1467,8 +1540,19 @@ func (s *TokenRefreshService) ensureOpenAIPrivacy(ctx context.Context, account *
 		return
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil && s.proxyRepo != nil {
+	proxyURL, requiredProxy, proxyErr := requiredOAuthMaintenanceProxy(ctx, account, s.proxyRepo)
+	if proxyErr != nil {
+		return
+	}
+	if requiredProxy {
+		// Keep the verified saved binding.
+	} else if account.RequireInitialProxy() {
+		var proxyErr error
+		proxyURL, proxyErr = resolveInitialProxy(ctx, account, s.proxyRepo)
+		if proxyErr != nil {
+			return
+		}
+	} else if account.ProxyID != nil && s.proxyRepo != nil {
 		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
 			proxyURL = p.URL()
 		}
@@ -1513,7 +1597,13 @@ func (s *TokenRefreshService) ensureAntigravityPrivacy(ctx context.Context, acco
 	projectID, _ := account.Credentials["project_id"].(string)
 
 	var proxyURL string
-	if account.ProxyID != nil && s.proxyRepo != nil {
+	if account.RequireInitialProxy() {
+		var proxyErr error
+		proxyURL, proxyErr = resolveInitialProxy(ctx, account, s.proxyRepo)
+		if proxyErr != nil {
+			return
+		}
+	} else if account.ProxyID != nil && s.proxyRepo != nil {
 		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
 			proxyURL = p.URL()
 		}

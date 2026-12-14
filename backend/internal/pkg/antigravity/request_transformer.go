@@ -324,6 +324,8 @@ func NeutralizeSystemIdentity(text string) string {
 	return text
 }
 
+func neutralizeClaudeIdentity(text string) string { return NeutralizeSystemIdentity(text) }
+
 func stripClaudeAttribution(text string) string {
 	trimmed := strings.TrimLeft(text, " \t\r\n")
 	if !strings.HasPrefix(trimmed, "x-anthropic-billing-header:") {
@@ -352,7 +354,7 @@ func buildSystemInstruction(system json.RawMessage, modelName string, opts Trans
 		// 尝试解析为字符串
 		var sysStr string
 		if err := json.Unmarshal(system, &sysStr); err == nil {
-			sysStr = NeutralizeSystemIdentity(sysStr)
+			sysStr = neutralizeClaudeIdentity(stripClaudeAttribution(sysStr))
 			if strings.TrimSpace(sysStr) != "" {
 				if strings.Contains(sysStr, "You are Antigravity") {
 					userHasAntigravityIdentity = true
@@ -368,7 +370,7 @@ func buildSystemInstruction(system json.RawMessage, modelName string, opts Trans
 			var sysBlocks []SystemBlock
 			if err := json.Unmarshal(system, &sysBlocks); err == nil {
 				for _, block := range sysBlocks {
-					block.Text = NeutralizeSystemIdentity(block.Text)
+					block.Text = neutralizeClaudeIdentity(stripClaudeAttribution(block.Text))
 					if block.Type == "text" && strings.TrimSpace(block.Text) != "" {
 						if strings.Contains(block.Text, "You are Antigravity") {
 							userHasAntigravityIdentity = true
@@ -559,6 +561,7 @@ const DummyThoughtSignature = "skip_thought_signature_validator"
 // allowDummyThought: 只有 Gemini 模型支持 dummy thought signature
 func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDummyThought, multimodalToolResults bool) ([]GeminiPart, bool, error) {
 	var parts []GeminiPart
+	var toolResults []GeminiPart
 	strippedThinking := false
 
 	// 尝试解析为字符串
@@ -577,7 +580,6 @@ func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDu
 	}
 
 	var toolMediaParts []GeminiPart
-	var toolResults []GeminiPart
 	for _, block := range blocks {
 		switch block.Type {
 		case "text":
@@ -609,6 +611,10 @@ func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDu
 			parts = append(parts, part)
 
 		case "image", "document":
+			if block.Type == "document" && block.Source != nil && block.Source.Type == "text" && block.Source.MediaType == "text/plain" {
+				parts = append(parts, GeminiPart{Text: block.Source.Data})
+				continue
+			}
 			if block.Source != nil && block.Source.Type == "base64" && strings.TrimSpace(block.Source.Data) != "" {
 				parts = append(parts, GeminiPart{
 					InlineData: &GeminiInlineData{
@@ -665,16 +671,16 @@ func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDu
 				for _, part := range media {
 					response.Parts = append(response.Parts, GeminiFunctionResponsePart{InlineData: part.InlineData})
 				}
-			} else {
-				toolMediaParts = append(toolMediaParts, media...)
 			}
 			toolResults = append(toolResults, GeminiPart{FunctionResponse: response})
+			if !multimodalToolResults {
+				toolMediaParts = append(toolMediaParts, media...)
+			}
 		}
 	}
 
 	parts = append(parts, toolMediaParts...)
 
-	// Interleaved notices must not split a parallel tool-result batch.
 	return append(toolResults, parts...), strippedThinking, nil
 }
 
@@ -706,6 +712,13 @@ func parseToolResultContent(content json.RawMessage, isError bool) string {
 		for _, item := range arr {
 			if text, ok := item["text"].(string); ok {
 				texts = append(texts, text)
+			}
+			if item["type"] == "document" {
+				if source, ok := item["source"].(map[string]any); ok && source["type"] == "text" && source["media_type"] == "text/plain" {
+					if text, ok := source["data"].(string); ok {
+						texts = append(texts, text)
+					}
+				}
 			}
 		}
 		result := strings.Join(texts, "\n")

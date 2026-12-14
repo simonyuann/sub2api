@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -29,6 +30,20 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 	account *Account,
 	body []byte,
 ) (*ForwardResult, error) {
+	if account.UsesGeminiUpstreamBridge() {
+		return s.forwardGeminiCompatible(ctx, c, account, body, APIProtocolChatCompletions)
+	}
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, err
+	}
+	if !accountAllowedByAPIKeyGroup(ctx, account) {
+		return nil, ErrAPIKeyPrimaryGroupRequired
+	}
+	if err := CheckUpstreamModeration(ctx, c, account); err != nil {
+		return nil, err
+	}
+
+	body = filterDeepSeekRequest(body, account)
 	startTime := time.Now()
 
 	var ccReq apicompat.ChatCompletionsRequest
@@ -92,6 +107,10 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	startTime time.Time,
 	opts geminiOpenAIForwardOptions,
 ) (*ForwardResult, error) {
+	defer beginNativeSearchObservation(ctx, c, account)()
+	writeError := func(c *gin.Context, status int, kind, message string) error {
+		return s.writeGeminiOpenAIError(c, opts.protocol, status, kind, message)
+	}
 	var req struct {
 		Model  string `json:"model"`
 		Stream bool   `json:"stream"`
@@ -107,17 +126,33 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
 		mappedModel = account.GetMappedModel(req.Model)
 	}
+	setNativeGeminiSearchModel(c, mappedModel)
 
 	geminiReq, err := convertClaudeMessagesToGeminiGenerateContent(claudeBody, mappedModel)
 	if err != nil {
-		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, writeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+	}
+	if opts.protocol == geminiOpenAIProtocolResponses {
+		geminiReq, err = applyGeminiResponsesToolChoice(geminiReq, opts.toolChoice)
+		if err != nil {
+			return nil, writeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		}
 	}
 	if geminiImageGenerationDenied(c, geminiReq, originalModel, req.Model, mappedModel) {
-		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
+		return nil, writeError(c, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
 	}
 	geminiReq = ensureGeminiFunctionCallThoughtSignatures(geminiReq)
 	geminiReq = applyGeminiCompatThinkingConfig(geminiReq, claudeBody, mappedModel, clientStream)
-	geminiReq = applyGeminiChatResponseFormat(geminiReq, opts.responseFormat, mappedModel)
+	geminiReq, err = applyGeminiChatResponseFormat(geminiReq, opts.responseFormat, mappedModel)
+	if err != nil {
+		// 排队心跳可能已提交 SSE 响应头，此时使用流内错误，不能追加裸 JSON。
+		if opts.protocol == geminiOpenAIProtocolChatCompletions && c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
+			_, _ = io.WriteString(c.Writer, buildChatStreamErrorSSE("invalid_response_format", err.Error())+"data: [DONE]\n\n")
+			c.Writer.Flush()
+			return nil, err
+		}
+		return nil, writeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+	}
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -154,7 +189,11 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 		}
 		requestIDHeader = idHeader
 
+		if err := checkAPIKeyLongContextRequestBeforeForward(ctx, c, upstreamReq, originalModel, mappedModel); err != nil {
+			return nil, err
+		}
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		s.rateLimitService.observeQualityResponse(upstreamReq.Context(), account, resp, err)
 		if err != nil {
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
@@ -269,17 +308,19 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	var firstTokenMs *int
 	clientDisconnect := false
 	streamFinished := false
+	var responseErr error
 	if clientStream {
 		streamRes, err := s.handleOpenAIStreamingResponseFromGemini(ctx, c, resp, startTime, originalModel, account.Type == AccountTypeOAuth, opts)
-		if err != nil {
+		if err != nil && (opts.protocol != geminiOpenAIProtocolResponses || streamRes == nil) {
 			return nil, err
 		}
+		responseErr = err
 		usage = streamRes.usage
 		firstTokenMs = streamRes.firstTokenMs
 		clientDisconnect = streamRes.clientDisconnect
 		streamFinished = streamRes.finished
 	} else if useUpstreamStream {
-		collected, usageObj, err := collectGeminiSSE(s.cfg, resp.Body, account.Type == AccountTypeOAuth)
+		collected, usageObj, _, err := collectGeminiSSEObserved(resp.Body, account.Type == AccountTypeOAuth, func(raw []byte) { observeNativeGeminiSearch(c, raw) })
 		if err != nil {
 			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
 		}
@@ -306,6 +347,9 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 
 	if usage == nil {
 		usage = &ClaudeUsage{}
+	}
+	if responseErr != nil && !usage.hasObservedTokens() {
+		return nil, responseErr
 	}
 
 	imageCount := 0
@@ -336,7 +380,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 		ClientDisconnect: clientDisconnect,
 
 		UpstreamPriceMultiplier: VertexUpstreamPriceMultiplier(account, mappedModel, ""),
-	}, nil
+	}, responseErr
 }
 
 func (s *GeminiMessagesCompatService) buildGeminiChatCompletionsUpstreamRequestFunc(
@@ -370,7 +414,7 @@ func (s *GeminiMessagesCompatService) buildGeminiChatCompletionsUpstreamRequestF
 			}
 
 			restGeminiReq := normalizeGeminiRequestForAIStudio(geminiReq)
-			upstreamReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(restGeminiReq))
+			upstreamReq, err := http.NewRequestWithContext(withOAuth429WireBody(ctx, restGeminiReq), http.MethodPost, fullURL, bytes.NewReader(restGeminiReq))
 			if err != nil {
 				return nil, "", err
 			}
@@ -421,7 +465,7 @@ func (s *GeminiMessagesCompatService) buildGeminiChatCompletionsUpstreamRequestF
 					return nil, "", err
 				}
 
-				upstreamReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(wrappedBytes))
+				upstreamReq, err := http.NewRequestWithContext(withOAuth429WireBody(ctx, wrappedBytes), http.MethodPost, fullURL, bytes.NewReader(wrappedBytes))
 				if err != nil {
 					return nil, "", err
 				}
@@ -443,7 +487,7 @@ func (s *GeminiMessagesCompatService) buildGeminiChatCompletionsUpstreamRequestF
 			}
 
 			restGeminiReq := normalizeGeminiRequestForAIStudio(geminiReq)
-			upstreamReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(restGeminiReq))
+			upstreamReq, err := http.NewRequestWithContext(withOAuth429WireBody(ctx, restGeminiReq), http.MethodPost, fullURL, bytes.NewReader(restGeminiReq))
 			if err != nil {
 				return nil, "", err
 			}
@@ -464,7 +508,7 @@ func (s *GeminiMessagesCompatService) buildGeminiChatCompletionsUpstreamRequestF
 			}
 
 			restGeminiReq := normalizeGeminiRequestForAIStudio(geminiReq)
-			upstreamReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(restGeminiReq))
+			upstreamReq, err := http.NewRequestWithContext(withOAuth429WireBody(ctx, restGeminiReq), http.MethodPost, fullURL, bytes.NewReader(restGeminiReq))
 			if err != nil {
 				return nil, "", err
 			}
@@ -505,6 +549,7 @@ func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
 
+	observeNativeGeminiSearch(c, respBody)
 	responsesResp, usage, err := geminiResponseToResponses(geminiResp, originalModel, respBody, nil)
 	if err != nil {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
@@ -710,9 +755,31 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 		return disconnected
 	}
 
-	reader := newBoundedSSELineReader(resp.Body, s.cfg)
+	reader := bufio.NewReader(resp.Body)
+	readLine := func() (string, error) { return reader.ReadString('\n') }
+	if opts.protocol == geminiOpenAIProtocolResponses {
+		// Use the existing bounded line pump for idle streams and cancellation.
+		scanner := bufio.NewScanner(resp.Body)
+		maxLineSize := defaultMaxLineSize
+		if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
+			maxLineSize = s.cfg.Gateway.MaxLineSize
+		}
+		scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+		pump := newAnthropicNativeLinePump(scanner, anthropicNativeStreamInterval(s.cfg))
+		defer pump.stop()
+		defer func() { _ = resp.Body.Close() }()
+		readLine = func() (string, error) { return pump.nextOrClientGone(c.Request.Context().Done()) }
+	}
+	failResponses := func(err error, code, message string) (*geminiStreamResult, error) {
+		if c.Request.Context().Err() != nil {
+			clientDisconnect = true
+			return streamResult(), c.Request.Context().Err()
+		}
+		writeAnthropicCompatResponsesStreamFailure(c, anthState, clientToolRestorer, &anthropicCompatStreamFailure{err: err, errType: code, message: message})
+		return streamResult(), err
+	}
 	for {
-		line, err := reader.ReadLineString()
+		line, err := readLine()
 		if len(line) > 0 {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if strings.HasPrefix(trimmed, "data:") {
@@ -726,7 +793,11 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 					}
 
 					var geminiResp map[string]any
-					if err := json.Unmarshal(rawBytes, &geminiResp); err == nil {
+					parseErr := json.Unmarshal(rawBytes, &geminiResp)
+					if opts.protocol == geminiOpenAIProtocolResponses && (parseErr != nil || geminiResp["error"] != nil) {
+						return failResponses(errors.New("invalid Gemini stream event"), "upstream_error", "Invalid upstream stream event")
+					}
+					if parseErr == nil {
 						if firstChunk {
 							firstChunk = false
 							ms := int(time.Since(startTime).Milliseconds())
@@ -735,6 +806,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 						if fr := extractGeminiFinishReason(geminiResp); fr != "" {
 							finishReason = fr
 						}
+						observeNativeGeminiSearch(c, rawBytes)
 						grounding.Observe(geminiResp)
 						if u := extractGeminiUsage(rawBytes); u != nil {
 							usage = *u
@@ -874,6 +946,17 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 			break
 		}
 		if err != nil {
+			if opts.protocol == geminiOpenAIProtocolResponses {
+				if finishReason != "" && c.Request.Context().Err() != nil {
+					clientDisconnect = true
+					break
+				}
+				code := "stream_read_error"
+				if errors.Is(err, errAnthropicNativeStreamIdle) {
+					code = "stream_timeout"
+				}
+				return failResponses(err, code, "Failed to read upstream stream")
+			}
 			if geminiStreamAbortedWithBillableOutput(c, err, &usage) {
 				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during chat completions stream, billing collected usage: %v", err)
 				clientDisconnect = true
@@ -883,6 +966,16 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 		}
 	}
 
+	if opts.protocol == geminiOpenAIProtocolResponses {
+		if c.Request.Context().Err() != nil && finishReason == "" {
+			clientDisconnect = true
+			return streamResult(), c.Request.Context().Err()
+		}
+		if finishReason == "" {
+			err := errors.New("gemini stream ended before finishReason")
+			return failResponses(err, "incomplete_stream", err.Error())
+		}
+	}
 	groundingInfo := grounding.Build()
 	if groundingInfo != nil {
 		if annotations := geminiGroundingToResponsesAnnotations(groundingInfo, seenText.seen.String()); len(annotations) > 0 {

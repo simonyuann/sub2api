@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"time"
@@ -29,9 +30,10 @@ func Logger() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 开始时间
 		startTime := time.Now()
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.RequestStartTime, startTime))
 
 		// 请求路径
-		path := c.Request.URL.Path
+		path := requestLogPath(c.Request.URL.Path)
 		var sample *httputil.UploadSample
 		switch {
 		case c.Request.Method == http.MethodPost && (path == "/v1/responses" || path == "/v1/responses/compact"):
@@ -92,6 +94,17 @@ func Logger() gin.HandlerFunc {
 			zap.String("protocol", protocol),
 			zap.String("method", method),
 			zap.String("path", path),
+		}
+		// 网关路径被规范化过（重复 /v1 折叠、或裸路径补 /v1）时补充原始路径，
+		// 便于按 original_path 统计用户 Base URL 的填法。
+		if aliasInfo, ok := gatewayPathAliasInfoFromContext(c.Request.Context()); ok {
+			fields = append(fields,
+				zap.String("gateway_original_path", aliasInfo.Original),
+				zap.String("gateway_path_alias_rule", string(aliasInfo.Rule)),
+			)
+			if aliasInfo.DuplicatePrefixes > 1 {
+				fields = append(fields, zap.Int("duplicate_v1_prefixes", aliasInfo.DuplicatePrefixes))
+			}
 		}
 		if sample != nil && sample.Mode != "" {
 			fields = append(fields, zap.String("upload_mode", sample.Mode),

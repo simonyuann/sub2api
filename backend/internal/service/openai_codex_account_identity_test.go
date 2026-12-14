@@ -31,6 +31,7 @@ func TestCodexRequestBodyIdentityNamespaceIsStablePerOAuthAccount(t *testing.T) 
 	account11 := &Account{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "chatgpt-account-11"}}
 	account19 := &Account{ID: 19, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "chatgpt-account-19"}}
 
+	original := bytes.Clone(body)
 	first, changed, err := applyCodexAccountIdentityClientMetadataRaw(body, account11, 77, "")
 	require.NoError(t, err)
 	require.True(t, changed)
@@ -61,6 +62,35 @@ func TestCodexRequestBodyIdentityNamespaceIsStablePerOAuthAccount(t *testing.T) 
 	require.NoError(t, json.Unmarshal([]byte(gjson.GetBytes(second, "client_metadata.x-codex-turn-metadata").String()), &embeddedSecond))
 	for _, field := range []string{"installation_id", "session_id", "thread_id", "turn_id", "window_id"} {
 		require.NotEqual(t, embeddedFirst[field], embeddedSecond[field], field)
+	}
+	require.Equal(t, original, body)
+	saved := bytes.Clone(first)
+	clear(body)
+	require.Equal(t, saved, first, "rewritten body must survive reuse of the input")
+}
+
+func BenchmarkCodexAccountIdentityMetadataHistory(b *testing.B) {
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "fixture-account"}}
+	for _, tc := range []struct {
+		name   string
+		size   int
+		fields string
+	}{
+		{"4KiB", 4 << 10, ""},
+		{"1MiB", 1 << 20, ""},
+		{"1MiBPromptCacheKey", 1 << 20, `,"prompt_cache_key":"fixture-session"`},
+	} {
+		body := []byte(`{"input":[{"role":"user","content":"` + strings.Repeat("x", tc.size) + `"}]` + tc.fields + `}`)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				_, changed, err := applyCodexAccountIdentityClientMetadataRaw(body, account, 77)
+				if err != nil || changed != (tc.fields != "") {
+					b.Fatalf("changed=%t, err=%v", changed, err)
+				}
+			}
+		})
 	}
 }
 
@@ -170,6 +200,59 @@ func TestBuildOpenAIWSHeadersNamespacesCodexIdentityByOAuthAccount(t *testing.T)
 	)
 	require.NoError(t, err)
 	require.Equal(t, httpRequest.Header.Get("session_id"), first.Get("session_id"), "HTTP and WS must derive the same identity from the raw client key")
+}
+
+func TestBuildUpstreamRequestOAuthHeaderOnlySession(t *testing.T) {
+	for _, tc := range []struct {
+		name, underscore, hyphen, cache, seed string
+		rebuild                               bool
+	}{
+		{name: "underscore", underscore: "client-session", seed: "client-session", rebuild: true},
+		{name: "hyphen", hyphen: "client-session", seed: "client-session", rebuild: true},
+		{name: "hyphen_priority", underscore: "other-session", hyphen: "client-session", seed: "client-session", rebuild: true},
+		{name: "cache_priority", underscore: "client-session", cache: "explicit-cache", seed: "explicit-cache", rebuild: true},
+		{name: "no_client_identity", rebuild: true},
+		{name: "ordinary_wire_unchanged", underscore: "client-session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &OpenAIGatewayService{}
+			body := []byte(`{"model":"gpt-5.1","input":[],"stream":true}`)
+			build := func(keyID int64, upstream string) http.Header {
+				t.Helper()
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+				c.Set("api_key", &APIKey{ID: keyID})
+				c.Request.Header.Set("session_id", tc.underscore)
+				c.Request.Header.Set("session-id", tc.hyphen)
+				c.Request.Header.Set("conversation_id", "old-provider-state-is-not-a-client-session")
+				c.Request.Header.Set("thread-id", "unchanged-client-thread")
+				original := c.Request.Header.Clone()
+				account := &Account{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+					Credentials: map[string]any{"chatgpt_account_id": upstream},
+					Extra:       map[string]any{"codex_fingerprint_mode": "off"}}
+				ctx := context.WithValue(context.Background(), openAIAgentRecoveryContextKey{}, &openAIAgentRecoveryRequest{omittedHistory: tc.rebuild})
+				req, err := svc.buildUpstreamRequest(ctx, c, account, body, "fixture-token", true, tc.cache, false)
+				require.NoError(t, err)
+				require.Equal(t, original, c.Request.Header, "upstream projection must not mutate the client identity")
+				if tc.seed == "" {
+					require.Empty(t, req.Header.Get("session_id"))
+					require.Empty(t, req.Header.Get("conversation_id"), "do not reuse a provider pointer as client intent or identity")
+				} else {
+					require.Equal(t, isolateOpenAIUpstreamSessionID(keyID, account, tc.seed), req.Header.Get("session_id"))
+					require.Equal(t, req.Header.Get("session_id"), req.Header.Get("conversation_id"))
+					require.NotEqual(t, tc.seed, req.Header.Get("session_id"))
+				}
+				return req.Header
+			}
+			first := build(77, "fixture-account-A")
+			require.Equal(t, first, build(77, "fixture-account-A"), "same client/account identity stays stable")
+			otherAccount, otherKey := build(77, "fixture-account-B"), build(88, "fixture-account-A")
+			if tc.seed != "" {
+				require.NotEqual(t, first.Get("session_id"), otherAccount.Get("session_id"))
+				require.NotEqual(t, first.Get("session_id"), otherKey.Get("session_id"))
+			}
+		})
+	}
 }
 
 func TestBuildUpstreamRequestNamespacesCodexIdentityByOAuthAccount(t *testing.T) {

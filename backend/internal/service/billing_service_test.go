@@ -150,7 +150,7 @@ func TestGetModelPricing_FallbackWarnLoggedOncePerModel(t *testing.T) {
 	svc := newTestBillingService()
 	buf := captureStdLog(t)
 
-	// glm-5.2 不在 LiteLLM,经 strings.Contains 命中 glm-5 兜底价 → 触发 fallback warn。
+	// 没有动态服务时使用随包的国内官方基价，仍只记录一次 fallback warn。
 	for i := 0; i < 5; i++ {
 		pricing, err := svc.GetModelPricing("glm-5.2")
 		require.NoError(t, err)
@@ -187,10 +187,10 @@ func TestGetModelPricing_GLM52UsesOwnPrice(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got)
 
-	// 官方 z.ai 口径:与 glm-5.1 同价(见 TestGetFallbackPricing_FamilyMatching)。
-	require.InDelta(t, 1.4e-6, got.InputPricePerToken, 1e-12)
-	require.InDelta(t, 4.4e-6, got.OutputPricePerToken, 1e-12)
-	require.InDelta(t, 0.26e-6, got.CacheReadPricePerToken, 1e-12)
+	// 国内官方数值作为本 fork 的账面基价，不再套用国际站美元价。
+	require.InDelta(t, 8e-6, got.InputPricePerToken, 1e-12)
+	require.InDelta(t, 28e-6, got.OutputPricePerToken, 1e-12)
+	require.InDelta(t, 2e-6, got.CacheReadPricePerToken, 1e-12)
 }
 
 func TestGetModelPricing_UnknownClaudeModelFallsBackToSonnet(t *testing.T) {
@@ -516,31 +516,31 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 		{
 			name:              "deepseek v4 pro",
 			model:             "deepseek-v4-pro",
-			expectedInput:     6.6e-7,
-			expectedOutput:    floatPtr(1.98e-6),
-			expectedCacheRead: floatPtr(2.2e-8),
+			expectedInput:     4.5e-6,
+			expectedOutput:    floatPtr(13.5e-6),
+			expectedCacheRead: floatPtr(0.15e-6),
 		},
 		{
 			name:              "deepseek v4 flash",
 			model:             "deepseek-v4-flash",
-			expectedInput:     1.5e-7,
-			expectedOutput:    floatPtr(6e-7),
-			expectedCacheRead: floatPtr(3e-9),
+			expectedInput:     1e-6,
+			expectedOutput:    floatPtr(4e-6),
+			expectedCacheRead: floatPtr(0.02e-6),
 		},
 		{
 			// deepseek-flash（= V4.1-Flash 新名）经前缀兜底同样命中 flash 价卡。
 			name:              "deepseek flash v41 name maps to flash",
 			model:             "deepseek-flash",
-			expectedInput:     1.5e-7,
-			expectedOutput:    floatPtr(6e-7),
-			expectedCacheRead: floatPtr(3e-9),
+			expectedInput:     1e-6,
+			expectedOutput:    floatPtr(4e-6),
+			expectedCacheRead: floatPtr(0.02e-6),
 		},
 		{
 			name:              "deepseek v4 flash vision exp",
 			model:             "deepseek-v4-flash-vision-exp",
-			expectedInput:     1.5e-7,
-			expectedOutput:    floatPtr(6e-7),
-			expectedCacheRead: floatPtr(3e-9),
+			expectedInput:     1e-6,
+			expectedOutput:    floatPtr(4e-6),
+			expectedCacheRead: floatPtr(0.02e-6),
 		},
 		{
 			// deepseek-chat / deepseek-reasoner 已停止服务，统一按 flash 价兜底。
@@ -565,27 +565,27 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 			expectedCacheRead: floatPtr(3e-9),
 		},
 
-		// ---- 智谱 GLM（z.ai USD 口径）----
+		// ---- 智谱 GLM（本次已核实型号使用国内账面基价，其余保持旧兜底）----
 		{
 			name:              "glm 5.3 flagship",
 			model:             "glm-5.3",
-			expectedInput:     1.4e-6,
-			expectedOutput:    floatPtr(4.4e-6),
-			expectedCacheRead: floatPtr(0.26e-6),
+			expectedInput:     8e-6,
+			expectedOutput:    floatPtr(28e-6),
+			expectedCacheRead: floatPtr(2e-6),
 		},
 		{
 			name:              "glm 5.3 flash",
 			model:             "glm-5.3-flash",
-			expectedInput:     0.15e-6,
-			expectedOutput:    floatPtr(0.5e-6),
-			expectedCacheRead: floatPtr(0.03e-6),
+			expectedInput:     0.8e-6,
+			expectedOutput:    floatPtr(2.8e-6),
+			expectedCacheRead: floatPtr(0.23e-6),
 		},
 		{
 			name:              "glm 5.2 flagship",
 			model:             "glm-5.2",
-			expectedInput:     1.4e-6,
-			expectedOutput:    floatPtr(4.4e-6),
-			expectedCacheRead: floatPtr(0.26e-6),
+			expectedInput:     8e-6,
+			expectedOutput:    floatPtr(28e-6),
+			expectedCacheRead: floatPtr(2e-6),
 		},
 		{
 			name:              "glm 5.1 flagship",
@@ -674,16 +674,16 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 		{
 			name:              "glm 5.3-flash vs glm 5.3 ordering (verbatim 5.3-flash)",
 			model:             "glm-5.3-flash",
-			expectedInput:     0.15e-6, // = glm-5.3-flash 价格（不是 glm-5.3 的 1.4e-6，更不是 glm-5 的 1e-6）
-			expectedOutput:    floatPtr(0.5e-6),
-			expectedCacheRead: floatPtr(0.03e-6),
+			expectedInput:     0.8e-6,
+			expectedOutput:    floatPtr(2.8e-6),
+			expectedCacheRead: floatPtr(0.23e-6),
 		},
 		{
 			name:              "glm 5.3 vs glm 5 ordering (verbatim 5.3)",
 			model:             "glm-5.3",
-			expectedInput:     1.4e-6, // = glm-5.3 价格（不是 glm-5 的 1e-6）
-			expectedOutput:    floatPtr(4.4e-6),
-			expectedCacheRead: floatPtr(0.26e-6),
+			expectedInput:     8e-6,
+			expectedOutput:    floatPtr(28e-6),
+			expectedCacheRead: floatPtr(2e-6),
 		},
 		{
 			name:              "glm 5.1 vs glm 5 ordering (verbatim 5.1)",
@@ -695,9 +695,9 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 		{
 			name:              "glm 5.2 vs glm 5 ordering (verbatim 5.2)",
 			model:             "glm-5.2",
-			expectedInput:     1.4e-6, // = glm-5.2 价格（不是 glm-5 的 1e-6）
-			expectedOutput:    floatPtr(4.4e-6),
-			expectedCacheRead: floatPtr(0.26e-6),
+			expectedInput:     8e-6,
+			expectedOutput:    floatPtr(28e-6),
+			expectedCacheRead: floatPtr(2e-6),
 		},
 		{
 			name:              "glm 4.5-air vs glm 4.5 ordering",
@@ -711,9 +711,9 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 		{
 			name:              "kimi k3 flagship",
 			model:             "kimi-k3",
-			expectedInput:     3e-6,
-			expectedOutput:    floatPtr(15e-6),
-			expectedCacheRead: floatPtr(0.30e-6),
+			expectedInput:     20e-6,
+			expectedOutput:    floatPtr(100e-6),
+			expectedCacheRead: floatPtr(2e-6),
 		},
 		{
 			name:              "kimi code bare alias k3",
@@ -746,9 +746,9 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 		{
 			name:              "kimi k2.6 flagship",
 			model:             "kimi-k2.6",
-			expectedInput:     0.95e-6,
-			expectedOutput:    floatPtr(4e-6),
-			expectedCacheRead: floatPtr(0.15e-6),
+			expectedInput:     6.5e-6,
+			expectedOutput:    floatPtr(27e-6),
+			expectedCacheRead: floatPtr(1.1e-6),
 		},
 		{
 			name:              "kimi for coding explicit alias",
@@ -782,9 +782,9 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 		{
 			name:              "kimi k2.6 vs k2 ordering",
 			model:             "kimi-k2.6",
-			expectedInput:     0.95e-6, // = k2.6 不是 k2 的 0.56e-6
-			expectedOutput:    floatPtr(4e-6),
-			expectedCacheRead: floatPtr(0.15e-6),
+			expectedInput:     6.5e-6,
+			expectedOutput:    floatPtr(27e-6),
+			expectedCacheRead: floatPtr(1.1e-6),
 		},
 		{
 			name:              "kimi k2 thinking hyphenated variant",
@@ -798,9 +798,9 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 		{
 			name:              "minimax m3",
 			model:             "minimax-m3",
-			expectedInput:     0.60e-6,
-			expectedOutput:    floatPtr(2.40e-6),
-			expectedCacheRead: floatPtr(0.12e-6),
+			expectedInput:     2.1e-6,
+			expectedOutput:    floatPtr(8.4e-6),
+			expectedCacheRead: floatPtr(0.42e-6),
 		},
 		{
 			name:              "minimax m3 long ctx boundary keep standard tier",
@@ -1696,7 +1696,7 @@ func TestCalculateCost_LargeTokenCount(t *testing.T) {
 func TestServiceTierCostMultiplier(t *testing.T) {
 	require.InDelta(t, 2.0, serviceTierCostMultiplier("priority"), 1e-12)
 	require.InDelta(t, 2.0, serviceTierCostMultiplier(" Priority "), 1e-12)
-	require.InDelta(t, 2.0, serviceTierCostMultiplier("ultrafast"), 1e-12)
+	require.InDelta(t, 6.0, serviceTierCostMultiplier("ultrafast"), 1e-12)
 	require.InDelta(t, 0.5, serviceTierCostMultiplier("flex"), 1e-12)
 	require.InDelta(t, 1.0, serviceTierCostMultiplier(""), 1e-12)
 	require.InDelta(t, 1.0, serviceTierCostMultiplier("default"), 1e-12)
@@ -2365,7 +2365,7 @@ func TestAstraUltrafastPricingUsesSixTimesStandard(t *testing.T) {
 	}
 	p, err := svc.GetModelPricing("gpt-6-sol")
 	require.NoError(t, err)
-	require.Equal(t, 2.0, configuredServiceTierMultiplier("ultrafast", p))
+	require.Equal(t, 6.0, configuredServiceTierMultiplier("ultrafast", p))
 }
 
 // 门控与计费共用同一判定：凡是分组会强制写入 ultrafast 的模型，都必须按 6x 计费。
@@ -2384,16 +2384,18 @@ func TestOpenAIUltrafastGateMatchesBilling(t *testing.T) {
 	} {
 		pricing, err := svc.GetModelPricing(tt.model)
 		require.NoError(t, err, tt.model)
-		require.Equal(t, tt.want, configuredServiceTierMultiplier(OpenAIFastTierUltrafast, pricing), tt.model)
+		require.Equal(t, 6.0, configuredServiceTierMultiplier(OpenAIFastTierUltrafast, pricing), tt.model)
 		require.Equal(t, tt.want == 6, openAIModelSupportsUltrafast(tt.model), tt.model)
 
+		// Fork keeps the existing 6x customer UltraFast rate on every model;
+		// only the two upstream-supported models may be forced into that tier.
 		// 渠道自定义价格与显式 Fast 倍率都不改变 Ultrafast 倍率。
 		custom, fast := 1e-6, 3.0
 		channelPricing, err := svc.GetModelPricingWithChannel(tt.model, &ChannelModelPricing{
 			InputPrice: &custom, OutputPrice: &custom, FastMultiplier: &fast,
 		})
 		require.NoError(t, err, tt.model)
-		require.Equal(t, tt.want, configuredServiceTierMultiplier(OpenAIFastTierUltrafast, channelPricing), tt.model)
+		require.Equal(t, 6.0, configuredServiceTierMultiplier(OpenAIFastTierUltrafast, channelPricing), tt.model)
 	}
 }
 
@@ -2403,7 +2405,7 @@ func TestGPT61SolExplicitZeroCacheWriteAcrossTiers(t *testing.T) {
 	pricing.pricingData, err = pricing.parsePricingData([]byte(`{"gpt-6.1-sol":{"litellm_provider":"openai","input_cost_per_token":0.000002,"output_cost_per_token":0.00001,"input_cost_per_token_flex":0.000001,"cache_creation_input_token_cost":0,"cache_creation_input_token_cost_priority":0.000005}}`))
 	require.NoError(t, err)
 	svc := NewBillingService(&config.Config{}, pricing)
-	for _, tier := range []string{"", "fast", "priority", "flex"} {
+	for _, tier := range []string{"", "fast", "priority", "flex", "ultrafast"} {
 		cost, err := svc.CalculateCostWithServiceTier("openai/gpt-6.1-sol-max", UsageTokens{CacheCreationTokens: 300000}, 1, tier)
 		require.NoError(t, err)
 		require.Zero(t, cost.CacheCreationCost)

@@ -65,12 +65,15 @@ func (h *GatewayHandler) geminiCachedContentsPreamble(c *gin.Context, component 
 func readGeminiCachedContentBody(c *gin.Context) ([]byte, bool) {
 	body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
 	if err != nil {
-		bodyLog := requestLogger(c, "handler.gemini_cached_contents")
-		if handleRequestBodyReadError(c, bodyLog, err) {
+		if middleware.RejectRequestBodyReadError(c, err) {
 			return nil, false
 		}
-		status, message := requestBodyReadFailure(bodyLog, c.Request, err)
-		googleErrorWithType(c, status, "invalid_request_error", "", message)
+		status, message := requestBodyReadFailure(nil, c.Request, err)
+		if status == pkghttputil.StatusClientClosedRequest {
+			c.Status(status)
+		} else {
+			googleError(c, status, message)
+		}
 		return nil, false
 	}
 	if len(body) == 0 {
@@ -133,7 +136,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 	subscription, _ := middleware.GetSubscriptionFromContext(c)
 	geminiConcurrency := NewConcurrencyHelper(h.concurrencyHelper.concurrencyService, SSEPingFormatNone, 0)
 	streamStarted := false
-	userReleaseFunc, err := geminiConcurrency.AcquireUserSlotWithWait(c, authSubject.UserID, authSubject.Concurrency, false, &streamStarted)
+	userReleaseFunc, err := geminiConcurrency.AcquireUserSlotWithWait(c, authSubject.UserID, authSubject.Concurrency, apiKey.ID, apiKey.ConcurrencyLimit, false, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gemini.cached_content.user_slot_acquire_failed", zap.Error(err))
 		googleConcurrencyError(c, err, "user")
@@ -214,6 +217,25 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		mappedModel := account.GetMappedModel(modelName)
+		// Account selection may lower the context boundary after ingress admission.
+		// Recheck before creating an upstream cache or incurring storage charges.
+		currentAPIKey := apiKey
+		if latestKey, ok := middleware.GetAPIKeyFromContext(c); ok && latestKey != nil {
+			currentAPIKey = latestKey
+		}
+		outboundBody, err := geminiCachedContentContextPolicyBody(body, mappedModel)
+		if err != nil {
+			accountReleaseFunc()
+			googleError(c, http.StatusBadRequest, "Invalid cached content payload")
+			return
+		}
+		if err := h.CheckAPIKeyLongContext(c.Request.Context(), currentAPIKey, outboundBody, mappedModel); err != nil {
+			accountReleaseFunc()
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			middleware.MarkIngressRejected(c, middleware.IngressRejectLongContextDisabled)
+			googleErrorWithType(c, http.StatusBadRequest, "invalid_request_error", service.APIKeyContextLengthExceededCode, service.APIKeyContextLengthExceededMessage)
+			return
+		}
 		usageFields := clientRequestedUsageFields(c, channelMapping, reqModel, mappedModel)
 		if !h.gatewayService.CacheStoragePriced(c.Request.Context(), &service.RecordUsageInput{
 			Result:             &service.ForwardResult{Model: modelName, UpstreamModel: mappedModel, CacheStorageTokenHours: 1},
@@ -238,6 +260,10 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 			return
 		}
 
+		if gateErr := service.CheckUpstreamModeration(c.Request.Context(), c, account); gateErr != nil {
+			accountReleaseFunc()
+			return
+		}
 		upstream, err := svc.CreateUpstream(c.Request.Context(), account, req, mappedModel, publicID, ttl)
 		accountReleaseFunc()
 		if err != nil {
@@ -335,6 +361,23 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 	}
 	markOpsRoutingCapacityLimited(c)
 	googleError(c, http.StatusServiceUnavailable, "No available Gemini accounts support explicit context caching")
+}
+
+// Match the final account model while preserving visible input for admission.
+// Canonicalization prevents a duplicate or case-variant public model from
+// replacing the unknown upstream model's default context boundary.
+func geminiCachedContentContextPolicyBody(body []byte, mappedModel string) ([]byte, error) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	for field := range payload {
+		if strings.EqualFold(field, "model") {
+			delete(payload, field)
+		}
+	}
+	payload["model"], _ = json.Marshal(mappedModel)
+	return json.Marshal(payload)
 }
 
 // GeminiCachedContentsList GET /v1beta/cachedContents

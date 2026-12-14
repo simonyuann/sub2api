@@ -45,6 +45,10 @@ func (h *GatewayHandler) KeyBillingInfo(c *gin.Context) {
 		h.errorResponse(c, http.StatusNotFound, "not_found_error", "Billing information is not supported in simple mode")
 		return
 	}
+	if len(apiKey.ConfiguredGroupIDs()) > 1 {
+		h.multiGroupKeyBilling(c, apiKey)
+		return
+	}
 	if apiKey.GroupID == nil {
 		h.errorResponse(c, http.StatusForbidden, "permission_error", "API key is not assigned to a group")
 		return
@@ -91,6 +95,15 @@ func keyBillingIncludes(c *gin.Context, section string) bool {
 
 func (h *GatewayHandler) resolveKeyBillingRate(c *gin.Context, apiKey *service.APIKey) (float64, bool) {
 	groupRate := apiKey.Group.RateMultiplier
+	if h.apiKeyService != nil {
+		terms, err := h.apiKeyService.CaptureAgentBillingTerms(c.Request.Context(), apiKey.UserID, *apiKey.GroupID)
+		if err != nil {
+			return 0, false
+		}
+		if terms != nil {
+			return terms.CustomerRateMultiplier * terms.SellMultiplier, true
+		}
+	}
 	switch apiKey.Group.Platform {
 	case service.PlatformOpenAI, service.PlatformGrok:
 		if h.openAIGatewayService == nil {

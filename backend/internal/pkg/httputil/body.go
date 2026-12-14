@@ -5,12 +5,13 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -35,6 +36,39 @@ const (
 type PrereadBody struct {
 	body   []byte
 	reader *bytes.Reader
+}
+
+type messagesPayloadKey struct{}
+
+// MessagesPayload separates immutable wire bytes from the decoded policy view.
+type MessagesPayload struct {
+	Wire, Decoded []byte
+	Encoding      string
+}
+
+// OriginalMessagesPayload returns the first entity read, before decompression
+// or admission rewrites. The decoded view is only for routing and policy checks.
+func OriginalMessagesPayload(ctx context.Context) (MessagesPayload, bool) {
+	p, ok := ctx.Value(messagesPayloadKey{}).(MessagesPayload)
+	return p, ok
+}
+
+func retainMessagesPayload(req *http.Request, raw, decoded []byte, encoding string) bool {
+	if req.URL == nil || !strings.HasSuffix(req.URL.Path, "/messages") {
+		return false
+	}
+	if _, ok := req.Context().Value(messagesPayloadKey{}).(MessagesPayload); ok {
+		return false
+	}
+	*req = *req.WithContext(context.WithValue(req.Context(), messagesPayloadKey{}, MessagesPayload{Wire: raw, Decoded: decoded, Encoding: encoding}))
+	return true
+}
+
+type decodedBodyLimitKey struct{}
+
+// WithDecodedBodyLimit applies a route's wire limit to decompression as well.
+func WithDecodedBodyLimit(ctx context.Context, maxBytes int64) context.Context {
+	return context.WithValue(ctx, decodedBodyLimitKey{}, maxBytes)
 }
 
 // NewPrereadBody 包装一段已读取的请求体。
@@ -74,6 +108,12 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 // requestBodyBuffer carries only allocations owned by the current helper.
 // Borrowed input (notably PrereadBody) has no charge to release: its original
 // owner may still retain it even if normalization creates a replacement.
+// ReadRequestBodyWithPreallocLimit preserves the fork's decoded payload cap.
+func ReadRequestBodyWithPreallocLimit(req *http.Request, maxDecodedBytes int64) ([]byte, error) {
+	body, err := readRequestBodyWithBudget(req, maxDecodedBytes)
+	return body.data, err
+}
+
 type requestBodyBuffer struct {
 	data    []byte
 	charged int64
@@ -85,7 +125,17 @@ func (b *requestBodyBuffer) release(ctx context.Context) {
 	releaseRequestBodyMemory(ctx, charged)
 }
 
-func readRequestBodyWithBudget(req *http.Request) (requestBodyBuffer, error) {
+func readRequestBodyWithBudget(req *http.Request, limits ...int64) (result requestBodyBuffer, resultErr error) {
+	maxDecodedBytes := int64(maxDecompressedBodySize)
+	if len(limits) > 0 && limits[0] > 0 {
+		maxDecodedBytes = limits[0]
+	}
+	defer func() {
+		if resultErr == nil && req != nil {
+			requestcapture.FromContext(req.Context()).ClientRequest(result.data, req.Header.Get("Content-Type"), req.Header)
+		}
+	}()
+
 	if req == nil || req.Body == nil {
 		return requestBodyBuffer{}, nil
 	}
@@ -108,28 +158,30 @@ func readRequestBodyWithBudget(req *http.Request) (requestBodyBuffer, error) {
 		}
 	}
 
-	startedAt := time.Now()
 	raw, err := readRequestBodyChunksWithBudget(req.Context(), req.Body, capHint, req.ContentLength)
 	if err != nil {
-		var readErr *RequestBodyReadError
-		if errors.As(err, &readErr) {
-			readErr.Elapsed = time.Since(startedAt)
-		}
 		return requestBodyBuffer{}, err
 	}
 
 	enc := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
 	if enc == "" || enc == "identity" {
+		retainMessagesPayload(req, raw.data, raw.data, enc)
 		RecordDecodedUpload(req.Context(), len(raw.data), len(raw.data), "identity")
 		return raw, nil
 	}
 
-	defer raw.release(req.Context())
-	decoded, err := decompressRequestBodyWithBudget(req.Context(), enc, raw.data)
+	retained := false
+	defer func() {
+		if !retained {
+			raw.release(req.Context())
+		}
+	}()
+	decoded, err := decompressRequestBodyWithBudget(req.Context(), enc, raw.data, maxDecodedBytes)
 	if err != nil {
 		return requestBodyBuffer{}, fmt.Errorf("decode Content-Encoding %q: %w", enc, err)
 	}
 
+	retained = retainMessagesPayload(req, raw.data, decoded.data, enc)
 	RecordDecodedUpload(req.Context(), len(raw.data), len(decoded.data), "compressed")
 	req.Header.Del("Content-Encoding")
 	req.Header.Del("Content-Length")
@@ -164,20 +216,22 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 		n := 0
 		var err error
 		for n < len(chunk) && err == nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return requestBodyBuffer{}, &RequestBodyReadError{Err: ctxErr, BytesRead: int64(total + n)}
+			if err := ctx.Err(); err != nil {
+				return requestBodyBuffer{}, err
 			}
 			var read int
 			read, err = reader.Read(chunk[n:])
 			n += read
 		}
-		// Report the read error before the context: on HTTP/1 a read deadline
-		// also cancels the request context, which would hide the timeout.
-		if err != nil && err != io.EOF {
-			return requestBodyBuffer{}, &RequestBodyReadError{Err: err, BytesRead: int64(total + n)}
+		// HTTP/1 can cancel the context as a side effect of the read deadline.
+		if IsRequestBodyReadTimeout(err) {
+			return requestBodyBuffer{}, err
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return requestBodyBuffer{}, &RequestBodyReadError{Err: ctxErr, BytesRead: int64(total + n)}
+		if err := ctx.Err(); err != nil {
+			return requestBodyBuffer{}, err
+		}
+		if err != nil && err != io.EOF {
+			return requestBodyBuffer{}, err
 		}
 		if n > 0 {
 			chunks = append(chunks, chunk[:n])
@@ -221,10 +275,29 @@ func ReadLenientJSONRequestBodyWithPrealloc(req *http.Request, maxNormalizedByte
 		return nil, err
 	}
 	normalized, err := normalizeLenientJSONRequestBody(req.Context(), body.data, maxNormalizedBytes)
-	if err != nil || normalized.charged > 0 {
+	if _, retained := OriginalMessagesPayload(req.Context()); !retained && (err != nil || normalized.charged > 0) {
 		body.release(req.Context())
 	}
 	return normalized.data, err
+}
+
+// ReadJSONRequestBodyWithOriginal retains the decoded payload while preparing a
+// separate compatibility view for routing. Both allocations remain charged to
+// the request memory budget until the request ends.
+func ReadJSONRequestBodyWithOriginal(req *http.Request, maxBytes int64) (normalized, original []byte, err error) {
+	if req == nil {
+		return nil, nil, nil
+	}
+	body, err := readRequestBodyWithBudget(req, maxBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	view, err := normalizeLenientJSONRequestBody(req.Context(), body.data, maxBytes)
+	if err != nil {
+		body.release(req.Context())
+		return nil, nil, err
+	}
+	return view.data, body.data, nil
 }
 
 func decompressRequestBody(encoding string, raw []byte) ([]byte, error) {
@@ -232,7 +305,17 @@ func decompressRequestBody(encoding string, raw []byte) ([]byte, error) {
 	return body.data, err
 }
 
-func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw []byte) (requestBodyBuffer, error) {
+func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw []byte, limits ...int64) (requestBodyBuffer, error) {
+	maxDecodedBytes := int64(maxDecompressedBodySize)
+	if len(limits) > 0 && limits[0] > 0 {
+		maxDecodedBytes = limits[0]
+	}
+
+	decoderMaxBytes := maxDecodedBytes
+	if limit, ok := ctx.Value(decodedBodyLimitKey{}).(int64); ok && limit > 0 && limit < maxDecodedBytes {
+		maxDecodedBytes = limit
+	}
+
 	var reader io.Reader
 	switch encoding {
 	case "zstd":
@@ -243,7 +326,7 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 		dec, err := zstd.NewReader(bytes.NewReader(raw),
 			zstd.WithDecoderConcurrency(1),
 			zstd.WithDecoderMaxWindow(maxRequestZstdWindowSize),
-			zstd.WithDecoderMaxMemory(maxDecompressedBodySize))
+			zstd.WithDecoderMaxMemory(uint64(decoderMaxBytes)))
 		if err != nil {
 			return requestBodyBuffer{}, err
 		}
@@ -266,13 +349,13 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 	default:
 		return requestBodyBuffer{}, errors.New("unsupported Content-Encoding")
 	}
-	decoded, err := readRequestBodyChunksWithBudget(ctx, io.LimitReader(reader, maxDecompressedBodySize+1), requestBodyReadInitCap, -1)
+	decoded, err := readRequestBodyChunksWithBudget(ctx, io.LimitReader(reader, maxDecodedBytes+1), requestBodyReadInitCap, -1)
 	if err != nil {
 		return requestBodyBuffer{}, err
 	}
-	if len(decoded.data) > maxDecompressedBodySize {
+	if int64(len(decoded.data)) > maxDecodedBytes {
 		decoded.release(ctx)
-		return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxDecompressedBodySize}
+		return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxDecodedBytes}
 	}
 	return decoded, nil
 }
@@ -298,6 +381,10 @@ func normalizeLenientJSONRequestBody(ctx context.Context, body []byte, maxNormal
 	}
 	if int64(len(body)) > maxNormalizedBytes {
 		return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxNormalizedBytes}
+	}
+
+	if len(body) >= 64<<10 && !hasJSONControlBytes(body) {
+		return requestBodyBuffer{data: body}, nil
 	}
 
 	normalizedSize := int64(len(body))
@@ -372,4 +459,24 @@ func isJSONControlByte(b byte) bool {
 func appendJSONUnicodeEscape(dst []byte, b byte) []byte {
 	const hex = "0123456789abcdef"
 	return append(dst, '\\', 'u', '0', '0', hex[b>>4], hex[b&0x0f])
+}
+
+func hasJSONControlBytes(body []byte) bool {
+	const ones, high = uint64(0x0101010101010101), uint64(0x8080808080808080)
+	for len(body) >= 8 {
+		word := binary.LittleEndian.Uint64(body)
+		// A zero byte identifies either a value below 0x20 or the DEL byte.
+		low := word & 0xe0e0e0e0e0e0e0e0
+		del := word ^ 0x7f7f7f7f7f7f7f7f
+		if (low-ones)&^low&high != 0 || (del-ones)&^del&high != 0 {
+			return true
+		}
+		body = body[8:]
+	}
+	for _, b := range body {
+		if isJSONControlByte(b) {
+			return true
+		}
+	}
+	return false
 }

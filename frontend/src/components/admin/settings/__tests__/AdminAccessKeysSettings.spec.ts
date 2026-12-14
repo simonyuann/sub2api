@@ -3,8 +3,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import AdminAccessKeysSettings from '../AdminAccessKeysSettings.vue'
 import zh from '@/i18n/locales/zh/adminAccessKeys'
 import en from '@/i18n/locales/en/adminAccessKeys'
-import { createI18n } from 'vue-i18n'
-const mountSettings = () => mount(AdminAccessKeysSettings, { global: { plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh: { adminAccessKeys: zh }, en: { adminAccessKeys: en } } })], stubs: { teleport: true } } })
+const mountSettings = () => mount(AdminAccessKeysSettings, { global: { stubs: { NewFeatureBadge: true, BaseDialog: { template: '<div v-if="show"><slot /><slot name="footer" /></div>', props: ['show'] } } } })
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: { id: 41 } }) }))
+vi.mock('vue-i18n', () => ({ useI18n: () => ({
+  t: (key: string, values: Record<string, unknown> = {}) => {
+    const message = zh[key.replace('adminAccessKeys.', '') as keyof typeof zh]
+    if (!message) throw new Error(`缺少翻译：${key}`)
+    return message.replace(/\{(\w+)\}/g, (_, name: string) => String(values[name]))
+  }
+}) }))
 import { getAllIncludingInactive } from '@/api/admin/groups'
 const mocks = vi.hoisted(() => ({ list: vi.fn(), create: vi.fn(), update: vi.fn(), rotate: vi.fn(), revoke: vi.fn(), deleteRecord: vi.fn(), stepUp: vi.fn((fn: () => unknown) => fn()) }))
 vi.mock('@/api/admin/adminAccessKeys', () => mocks)
@@ -178,7 +185,7 @@ describe('管理员受限密钥配置', () => {
     expect(wrapper.text()).not.toContain('kiro')
     await wrapper.get('[data-test="save"]').trigger('click')
     await flushPromises()
-    expect(mocks.update).toHaveBeenCalledWith('key-2', expect.objectContaining({ name: '新名称', allowed_ips: [], policy: { rules, global_permissions: [], full_access: false } }))
+    expect(mocks.update).toHaveBeenCalledWith('key-2', expect.objectContaining({ name: '新名称', allowed_ips: [], policy: { full_access: false, rules, global_permissions: [] } }))
   })
   it('空数组返回 null 时仍可创建默认无权限密钥', async () => {
     mocks.list.mockResolvedValueOnce({ items: null, permissions: null })

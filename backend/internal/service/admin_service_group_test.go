@@ -1357,20 +1357,21 @@ func TestAdminService_CreateGroup_NormalizesForceOpenAIFastByPlatform(t *testing
 			svc := &adminServiceImpl{groupRepo: repo}
 
 			group, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
-				Name: "fast-" + tt.name, Platform: tt.platform, RateMultiplier: 1, ForceOpenAIFast: true, FreeOpenAIFast: true,
+				Name: "fast-" + tt.name, Platform: tt.platform, RateMultiplier: 1, ForceOpenAIFast: true, FreeOpenAIFast: true, FreeOpenAIUltrafast: true,
 			})
 
 			require.NoError(t, err)
 			require.NotNil(t, group)
 			require.Equal(t, tt.want, repo.created.ForceOpenAIFast)
 			require.Equal(t, tt.want, repo.created.FreeOpenAIFast)
+			require.Equal(t, tt.want, repo.created.FreeOpenAIUltrafast)
 		})
 	}
 }
 
 func TestAdminService_UpdateGroup_ClearsForceOpenAIFastWhenPlatformChanges(t *testing.T) {
 	existingGroup := &Group{
-		ID: 1, Name: "existing-fast", Platform: PlatformOpenAI, Status: StatusActive, ForceOpenAIFast: true, FreeOpenAIFast: true,
+		ID: 1, Name: "existing-fast", Platform: PlatformOpenAI, Status: StatusActive, ForceOpenAIFast: true, FreeOpenAIFast: true, FreeOpenAIUltrafast: true,
 	}
 	repo := &groupRepoStubForAdmin{getByID: existingGroup}
 	svc := &adminServiceImpl{groupRepo: repo}
@@ -1383,6 +1384,7 @@ func TestAdminService_UpdateGroup_ClearsForceOpenAIFastWhenPlatformChanges(t *te
 	require.NotNil(t, group)
 	require.False(t, repo.updated.ForceOpenAIFast)
 	require.False(t, repo.updated.FreeOpenAIFast)
+	require.False(t, repo.updated.FreeOpenAIUltrafast)
 }
 
 func TestAdminService_UpdateGroup_ForceOpenAIFastInvalidatesAuthCache(t *testing.T) {
@@ -1395,14 +1397,16 @@ func TestAdminService_UpdateGroup_ForceOpenAIFastInvalidatesAuthCache(t *testing
 	enabled := true
 
 	group, err := svc.UpdateGroup(context.Background(), existingGroup.ID, &UpdateGroupInput{
-		ForceOpenAIFast: &enabled,
-		FreeOpenAIFast:  &enabled,
+		ForceOpenAIFast:     &enabled,
+		FreeOpenAIFast:      &enabled,
+		FreeOpenAIUltrafast: &enabled,
 	})
 
 	require.NoError(t, err)
 	require.NotNil(t, group)
 	require.True(t, repo.updated.ForceOpenAIFast)
 	require.True(t, repo.updated.FreeOpenAIFast)
+	require.True(t, repo.updated.FreeOpenAIUltrafast)
 	require.Equal(t, []int64{existingGroup.ID}, invalidator.groupIDs)
 }
 
@@ -2351,6 +2355,22 @@ func TestAdminService_CreateGroup_CodexModelsManifestConfigDisabledAccepted(t *t
 	require.False(t, repo.created.CodexModelsManifestConfig.Enabled)
 }
 
+func TestAdminServiceCreateGroupHonorsExplicitImageGenerationDisabled(t *testing.T) {
+	for _, platform := range []string{PlatformGemini, PlatformAntigravity, PlatformComposite} {
+		t.Run(platform, func(t *testing.T) {
+			disabled := false
+			repo := &groupRepoStubForAdmin{}
+			svc := &adminServiceImpl{groupRepo: repo}
+			group, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
+				Name: platform + "-explicit-off", Platform: platform, RateMultiplier: 1,
+				AllowImageGenerationExplicit: &disabled,
+			})
+			require.NoError(t, err)
+			require.False(t, group.AllowImageGeneration)
+			require.False(t, repo.created.AllowImageGeneration)
+		})
+	}
+}
 func TestAdminService_CreateGroup_NormalizesForceOpenAIUltrafastByPlatform(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
@@ -2366,12 +2386,14 @@ func TestAdminService_CreateGroup_NormalizesForceOpenAIUltrafastByPlatform(t *te
 			svc := &adminServiceImpl{groupRepo: repo}
 
 			group, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
-				Name: "ultrafast-" + tt.name, Platform: tt.platform, RateMultiplier: 1, ForceOpenAIUltrafast: true,
+				Name: "ultrafast-" + tt.name, Platform: tt.platform, RateMultiplier: 1, ForceOpenAIUltrafast: true, ForceOpenAIUltrafastOAuthOnly: true, ForceOpenAIFastOAuthOnly: true,
 			})
 
 			require.NoError(t, err)
 			require.NotNil(t, group)
 			require.Equal(t, tt.want, repo.created.ForceOpenAIUltrafast)
+			require.Equal(t, tt.want, repo.created.ForceOpenAIUltrafastOAuthOnly)
+			require.Equal(t, tt.want, repo.created.ForceOpenAIFastOAuthOnly)
 			require.False(t, repo.created.ForceOpenAIFast)
 		})
 	}
@@ -2496,4 +2518,56 @@ func TestAdminService_UpdateGroup_ForceOpenAIUltrafast(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, repo.updated.ForceOpenAIUltrafast)
 	})
+}
+
+func TestAdminService_UpdateGroup_UltrafastOAuthOnly(t *testing.T) {
+	for _, platform := range []string{PlatformOpenAI, PlatformComposite, PlatformAnthropic} {
+		t.Run(platform, func(t *testing.T) {
+			existing := &Group{ID: 1, Name: "g", Platform: platform, Status: StatusActive, ForceOpenAIUltrafast: true}
+			repo := &groupRepoStubForAdmin{getByID: existing}
+			invalidator := &authCacheInvalidatorStub{}
+			svc := &adminServiceImpl{groupRepo: repo, authCacheInvalidator: invalidator}
+			enabled := true
+			_, err := svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{ForceOpenAIUltrafastOAuthOnly: &enabled})
+			require.NoError(t, err)
+			want := platform != PlatformAnthropic
+			require.Equal(t, want, repo.updated.ForceOpenAIUltrafastOAuthOnly)
+			require.Equal(t, []int64{existing.ID}, invalidator.groupIDs)
+			repo.getByID = repo.updated
+			_, err = svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{})
+			require.NoError(t, err)
+			require.Equal(t, want, repo.updated.ForceOpenAIUltrafastOAuthOnly, "omitted flag must be preserved")
+			repo.getByID = repo.updated
+			enabled = false
+			_, err = svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{ForceOpenAIUltrafastOAuthOnly: &enabled})
+			require.NoError(t, err)
+			require.False(t, repo.updated.ForceOpenAIUltrafastOAuthOnly)
+		})
+	}
+}
+
+func TestAdminService_UpdateGroup_FastOAuthOnly(t *testing.T) {
+	for _, platform := range []string{PlatformOpenAI, PlatformComposite, PlatformAnthropic} {
+		t.Run(platform, func(t *testing.T) {
+			existing := &Group{ID: 1, Name: "g", Platform: platform, Status: StatusActive, ForceOpenAIFast: true}
+			repo := &groupRepoStubForAdmin{getByID: existing}
+			invalidator := &authCacheInvalidatorStub{}
+			svc := &adminServiceImpl{groupRepo: repo, authCacheInvalidator: invalidator}
+			enabled := true
+			_, err := svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{ForceOpenAIFastOAuthOnly: &enabled})
+			require.NoError(t, err)
+			want := platform != PlatformAnthropic
+			require.Equal(t, want, repo.updated.ForceOpenAIFastOAuthOnly)
+			require.Equal(t, []int64{existing.ID}, invalidator.groupIDs)
+			repo.getByID = repo.updated
+			_, err = svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{})
+			require.NoError(t, err)
+			require.Equal(t, want, repo.updated.ForceOpenAIFastOAuthOnly, "omitted flag must be preserved")
+			repo.getByID = repo.updated
+			enabled = false
+			_, err = svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{ForceOpenAIFastOAuthOnly: &enabled})
+			require.NoError(t, err)
+			require.False(t, repo.updated.ForceOpenAIFastOAuthOnly)
+		})
+	}
 }

@@ -500,6 +500,8 @@ function resolvePendingOAuthCallbackRoute(provider: string): string {
       return '/auth/oidc/callback'
     case 'wechat':
       return '/auth/wechat/callback'
+    case 'qq':
+      return '/auth/qq/callback'
     default:
       return '/auth/callback'
   }
@@ -783,11 +785,11 @@ function buildEmailSuffixNotAllowedMessage(): string {
 }
 
 function buildRegistrationErrorMessage(error: unknown, fallback: string): string {
+  if (extractApiErrorCode(error) === 'EMAIL_ALIAS_NOT_ALLOWED') {
+    return t('auth.emailAliasNotAllowed')
+  }
   if (extractApiErrorCode(error) === 'EMAIL_DOMAIN_REGISTRATION_LIMIT') {
     return t('auth.emailDomainRegistrationLimit')
-  }
-  if (extractApiErrorCode(error) === 'EMAIL_BLOCKED') {
-    return t('auth.errors.EMAIL_BLOCKED')
   }
   return buildAuthErrorMessage(error, { fallback })
 }

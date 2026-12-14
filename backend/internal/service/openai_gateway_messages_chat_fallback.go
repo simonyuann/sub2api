@@ -40,40 +40,35 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	// 1. Parse Anthropic request
 	var anthropicReq apicompat.AnthropicRequest
 	if err := json.Unmarshal(body, &anthropicReq); err != nil {
-		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
-		return nil, fmt.Errorf("parse anthropic request: %w", err)
+		return nil, rejectGatewayRequest(c, writeAnthropicError, "Failed to parse request body", fmt.Errorf("parse anthropic request: %w", err))
 	}
 	originalModel := anthropicReq.Model
 	if strings.TrimSpace(originalModel) == "" {
-		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
-		return nil, fmt.Errorf("missing model in request")
+		return nil, rejectGatewayRequest(c, writeAnthropicError, "model is required", fmt.Errorf("missing model in request"))
 	}
 	applyOpenAICompatModelNormalization(&anthropicReq)
 	clientStream := anthropicReq.Stream
 
 	// 2. Anthropic → Chat Completions (direct, no Responses intermediary)
-	chatReq, err := apicompat.AnthropicToChatCompletionsRequestWithMinOutputTokens(
+	chatReq, err := apicompat.AnthropicToChatCompletionsRequestForTarget(
 		&anthropicReq,
-		configuredMinOutputTokens(s.cfg),
+		configuredMinOutputTokens(s.cfg), supportsDeepSeekFileIDs(account),
 	)
 	if err != nil {
-		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, fmt.Errorf("convert anthropic to chat completions: %w", err)
+		return nil, rejectGatewayRequest(c, writeAnthropicError, err.Error(), fmt.Errorf("convert anthropic to chat completions: %w", err))
 	}
 
 	billingModel := resolveOpenAIForwardModel(account, anthropicReq.Model, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 	if err := validateGPT61RawEffort(body, upstreamModel); err != nil {
-		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, err
+		return nil, rejectGatewayRequest(c, writeAnthropicError, err.Error(), err)
 	}
 	if openai.RequiresResponsesForToolCalls(upstreamModel) && len(anthropicReq.Tools) > 0 {
 		err := fmt.Errorf("%s requires Responses for tool calls; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel))
-		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, err
+		return nil, rejectGatewayRequest(c, writeAnthropicError, err.Error(), err)
 	}
 	chatReq.Model = upstreamModel
-	if openai.IsGPT61SolModelSpelling(upstreamModel) || openai.GPT62ModelID(upstreamModel) != "" {
+	if openai.GPT63ModelID(upstreamModel) != "" || openai.IsGPT61SolModelSpelling(upstreamModel) || openai.GPT62ModelID(upstreamModel) != "" {
 		chatReq.Temperature = nil
 		chatReq.TopP = nil
 	}
@@ -93,7 +88,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		chatBody = normalizedBody
 	}
 	if account.Platform == PlatformOpenAI {
-		policyBody, changed, policyErr := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, chatBody)
+		policyBody, changed, policyErr := applyOpenAIReasoningEffortPolicyForGLMFromContext(ctx, chatBody, upstreamModel)
 		if policyErr != nil {
 			if IsReasoningEffortPolicyDenied(policyErr) {
 				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
@@ -106,6 +101,10 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		}
 	}
 	if err := validateGPT61CompatRequest(chatBody, upstreamModel); err != nil {
+		return nil, rejectGatewayRequest(c, writeAnthropicError, err.Error(), err)
+	}
+	chatBody, err = normalizeMistralChatRequest(account, chatBody)
+	if err != nil {
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
@@ -250,6 +249,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	usage := scan.Usage
 
 	if scan.Err != nil {
+		if len(scan.SemanticFailure) > 0 {
+			scan.Err = writeNativeAnthropicSemanticFailure(c, scan.SemanticFailure, originalModel)
+		}
 		// Broken upstream read: skip finalization so no synthetic message_stop
 		// masks the truncation, and surface the error to flag usage incomplete
 		// (mirrors forwardResponsesViaRawChatCompletions).
@@ -290,6 +292,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	}
 	if !scan.SawDone {
 		logCCStreamMissingDoneSentinel("openai messages chat fallback", requestID)
+	}
+	if !scan.SawDone || clientDisconnected {
+		usage.CacheReadKnown = false
 	}
 
 	return &OpenAIForwardResult{

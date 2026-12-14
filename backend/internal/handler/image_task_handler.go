@@ -26,6 +26,11 @@ type AsyncImageHandler struct {
 	execute func(platform string, c *gin.Context)
 }
 
+const (
+	imageTaskPersistenceAttempts = 3
+	imageTaskPersistenceDelay    = time.Second
+)
+
 func NewAsyncImageHandler(tasks *service.ImageTaskService, openAI *OpenAIGatewayHandler) *AsyncImageHandler {
 	h := &AsyncImageHandler{tasks: tasks, openAI: openAI}
 	h.execute = h.executeWithGateway
@@ -77,12 +82,14 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 
 	body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
 	if err != nil {
-		bodyLog := requestLogger(c, "handler.image_task.create")
-		if handleRequestBodyReadError(c, bodyLog, err) {
+		if middleware2.RejectRequestBodyReadError(c, err) {
 			return
 		}
-		status, message := requestBodyReadFailure(bodyLog, c.Request, err)
-		imageTaskJSONError(c, status, "invalid_request_error", message)
+		if maxErr, ok := extractMaxBytesError(err); ok {
+			imageTaskJSONError(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(maxErr.Limit))
+			return
+		}
+		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", "Failed to read request body")
 		return
 	}
 	if len(body) == 0 {
@@ -94,7 +101,7 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		return
 	}
 	if err := h.validateRequest(c, platform, body); err != nil {
-		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		imageTaskValidationError(c, err)
 		return
 	}
 	if !h.checkSecurityAuditBeforeSubmit(c, apiKey, platform, body) {
@@ -108,12 +115,17 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		}
 		return
 	}
-	task, err := h.tasks.Create(c.Request.Context(), service.ImageTaskOwner{UserID: apiKey.UserID, APIKeyID: apiKey.ID})
+	owner := service.ImageTaskOwner{UserID: apiKey.UserID, APIKeyID: apiKey.ID}
+	task, err := h.tasks.Create(c.Request.Context(), owner)
 	if err != nil {
 		cancel()
 		imageTaskError(c, err)
 		return
 	}
+	// Retain before returning 202, while the submission is still counted. The
+	// task keeps its independent context and existing billing/result path.
+	releaseTask := middleware2.RetainBusinessTask(c.Request.Context())
+	releaseTeam := service.TeamRequestFromContext(c.Request.Context()).Acquire()
 
 	pollURL := imageTaskPollURL(c.Request.URL.Path, task.ID)
 	c.Header("Cache-Control", "no-store")
@@ -129,7 +141,14 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		"poll_url":   pollURL,
 	})
 
-	go h.run(task.ID, platform, taskCtx, recorder, cancel)
+	go func() {
+		defer releaseTeam()
+		if h.run(task.ID, owner, platform, taskCtx, recorder, cancel) {
+			releaseTask()
+		}
+		// Unresolved terminal persistence deliberately retains drain responsibility.
+		// A retry budget expiring is not a durable handoff or terminal success.
+	}()
 }
 
 func (h *AsyncImageHandler) checkSecurityAuditBeforeSubmit(c *gin.Context, apiKey *service.APIKey, platform string, body []byte) bool {
@@ -149,7 +168,7 @@ func (h *AsyncImageHandler) checkSecurityAuditBeforeSubmit(c *gin.Context, apiKe
 	} else if h.openAI.gatewayService != nil {
 		parsed, err := h.openAI.gatewayService.ParseOpenAIImagesRequest(c, body)
 		if err != nil {
-			imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			imageTaskValidationError(c, err)
 			return false
 		}
 		model, moderationBody = parsed.Model, parsed.ModerationBody()
@@ -227,20 +246,26 @@ func (h *AsyncImageHandler) executeWithGateway(platform string, c *gin.Context) 
 	h.openAI.Images(c)
 }
 
-func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, recorder *httptest.ResponseRecorder, cancel context.CancelFunc) {
+func (h *AsyncImageHandler) run(taskID string, owner service.ImageTaskOwner, platform string, taskCtx *gin.Context, recorder *httptest.ResponseRecorder, cancel context.CancelFunc) (persisted bool) {
 	defer cancel()
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			logger.L().Error("image_task.execution_panicked", zap.String("task_id", taskID), zap.Any("panic", recovered))
-			h.failTask(taskID, http.StatusInternalServerError, imageTaskErrorPayload("api_error", "image generation task panicked"))
+			persisted = h.failTask(taskID, owner, http.StatusInternalServerError, imageTaskErrorPayload("api_error", "image generation task panicked"))
 		}
 	}()
 
 	h.execute(platform, taskCtx)
 	body := bytes.TrimSpace(recorder.Body.Bytes())
 	if err := taskCtx.Request.Context().Err(); err != nil && len(body) == 0 {
-		h.failTask(taskID, http.StatusGatewayTimeout, imageTaskErrorPayload("timeout_error", "image generation task timed out"))
-		return
+		return h.failTask(taskID, owner, http.StatusGatewayTimeout, imageTaskErrorPayload("timeout_error", "image generation task timed out"))
+	}
+	// JSON whitespace keepalives may commit 200 before a local policy denial.
+	// The worker's semantic result is independent of that transport status.
+	if status, ok := taskCtx.Get(upstreamAuditFailureStatusKey); ok {
+		if code, ok := status.(int); ok && code >= 400 {
+			return h.failTask(taskID, owner, code, extractImageTaskError(body))
+		}
 	}
 	statusCode := recorder.Code
 	if statusCode == 0 {
@@ -248,21 +273,58 @@ func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, r
 	}
 	if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
 		if len(body) == 0 || !json.Valid(body) {
-			h.failTask(taskID, http.StatusBadGateway, imageTaskErrorPayload("api_error", "upstream returned an invalid image response"))
-			return
+			return h.failTask(taskID, owner, http.StatusBadGateway, imageTaskErrorPayload("api_error", "upstream returned an invalid image response"))
 		}
-		if err := h.tasks.Complete(context.Background(), taskID, statusCode, json.RawMessage(body)); err != nil {
-			logger.L().Error("image_task.complete_store_failed", zap.String("task_id", taskID), zap.Error(err))
-		}
-		return
+		return h.persistImageTaskTerminal(taskID, owner, func(ctx context.Context) error {
+			return h.tasks.Complete(ctx, taskID, statusCode, json.RawMessage(body))
+		})
 	}
-	h.failTask(taskID, statusCode, extractImageTaskError(body))
+	return h.failTask(taskID, owner, statusCode, extractImageTaskError(body))
 }
 
-func (h *AsyncImageHandler) failTask(taskID string, statusCode int, taskErr json.RawMessage) {
-	if err := h.tasks.Fail(context.Background(), taskID, statusCode, taskErr); err != nil {
-		logger.L().Error("image_task.failure_store_failed", zap.String("task_id", taskID), zap.Error(err))
+func (h *AsyncImageHandler) failTask(taskID string, owner service.ImageTaskOwner, statusCode int, taskErr json.RawMessage) bool {
+	return h.persistImageTaskTerminal(taskID, owner, func(ctx context.Context) error {
+		return h.tasks.Fail(ctx, taskID, statusCode, taskErr)
+	})
+}
+
+// Retry only result storage/offload, never the gateway execution or settlement.
+// Maintenance and the generation deadline do not cancel these bounded attempts.
+func (h *AsyncImageHandler) persistImageTaskTerminal(taskID string, owner service.ImageTaskOwner, store func(context.Context) error) bool {
+	for attempt := 1; attempt <= imageTaskPersistenceAttempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), h.tasks.ExecutionTimeout())
+		err := writeImageTaskTerminal(ctx, func(ctx context.Context) error {
+			// A write may have succeeded before its reply was lost. Observe an
+			// existing terminal record before retrying any result offload/write.
+			task, err := h.tasks.Get(ctx, owner, taskID)
+			if err != nil {
+				return err
+			}
+			if task.Status == service.ImageTaskStatusCompleted || task.Status == service.ImageTaskStatusFailed {
+				return nil
+			}
+			return store(ctx)
+		})
+		cancel()
+		if err == nil {
+			return true
+		}
+		logger.L().Error("image_task.terminal_store_failed", zap.String("task_id", taskID), zap.Int("attempt", attempt), zap.Error(err))
+		if attempt < imageTaskPersistenceAttempts {
+			time.Sleep(imageTaskPersistenceDelay)
+		}
 	}
+	logger.L().Error("image_task.persistence_unresolved_drain_retained", zap.String("task_id", taskID))
+	return false
+}
+
+func writeImageTaskTerminal(ctx context.Context, store func(context.Context) error) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("terminal image task storage panicked")
+		}
+	}()
+	return store(ctx)
 }
 
 func newAsyncImageContext(c *gin.Context, body []byte, timeoutDuration time.Duration) (*gin.Context, *httptest.ResponseRecorder, context.CancelFunc, error) {
@@ -345,4 +407,13 @@ func imageTaskError(c *gin.Context, err error) {
 func imageTaskJSONError(c *gin.Context, status int, code, message string) {
 	c.Header("Cache-Control", "no-store")
 	c.JSON(status, gin.H{"error": gin.H{"type": code, "code": code, "message": message}})
+}
+
+// Authorization storage failure is temporary, not an invalid image request.
+func imageTaskValidationError(c *gin.Context, err error) {
+	if errors.Is(err, service.ErrImageModelAuthorizationUnavailable) {
+		imageTaskJSONError(c, http.StatusServiceUnavailable, "api_error", err.Error())
+		return
+	}
+	imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 }

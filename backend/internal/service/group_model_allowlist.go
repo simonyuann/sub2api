@@ -29,21 +29,39 @@ func GroupModelAllowlistFromDomain(cfg domain.GroupModelAllowlist) GroupModelAll
 }
 
 // supplementUnmappedOpenAIModels ensures a partial mapping catalog does not
-// hide models from unmapped or unrestricted passthrough OpenAI accounts.
-// An empty catalog is left unchanged so callers retain their existing
-// discovery fallback.
-func supplementUnmappedOpenAIModels(accounts []Account, models []string) []string {
-	if len(models) == 0 {
+// hide models from unmapped or passthrough OpenAI accounts. An empty catalog is
+// left unchanged so callers retain their existing discovery fallback. Each
+// account contributes only defaults allowed by its own group restrictions.
+func supplementUnmappedOpenAIModels(accounts []Account, groupID *int64, models []string) []string {
+	if len(models) == 0 && !slices.ContainsFunc(accounts, func(a Account) bool { return a.hasOAuthInitialModelSelection() }) {
 		return models
 	}
+	catalog := openai.DefaultModelIDs()
+	defaults := make([]string, 0, len(catalog))
+	seen := make(map[string]struct{}, len(catalog))
 	for i := range accounts {
 		account := &accounts[i]
-		unrestrictedPassthrough := account.IsOpenAIPassthroughEnabled() && !account.IsOpenAIPassthroughModelFilterEnabled()
-		if account.Platform == PlatformOpenAI && (unrestrictedPassthrough || len(account.GetModelMapping()) == 0) {
-			return dedupeAndSortModelIDs(slices.Concat(models, openai.DefaultModelIDs()))
+		if account.hasOAuthInitialModelSelection() {
+			continue
+		}
+		unrestrictedCatalog := (account.IsOpenAIPassthroughEnabled() && !account.IsOpenAIPassthroughModelFilterEnabled()) || account.IsOpenAIModelMappingAliases() || len(account.GetModelMapping()) == 0
+		if account.Platform != PlatformOpenAI || !unrestrictedCatalog {
+			continue
+		}
+		for _, model := range catalog {
+			if _, found := seen[model]; !found && account.IsModelAllowedInGroup(groupID, model) {
+				seen[model] = struct{}{}
+				defaults = append(defaults, model)
+			}
+		}
+		if len(defaults) == len(catalog) {
+			break
 		}
 	}
-	return models
+	if len(defaults) == 0 {
+		return models
+	}
+	return dedupeAndSortModelIDs(slices.Concat(models, defaults))
 }
 
 // normalizeGroupModelAllowlist 归一化管理端提交的分组模型白名单：
@@ -99,8 +117,15 @@ func (a GroupModelAllowlist) Allows(model string) bool {
 	if model == "" {
 		return true
 	}
+	return modelMatchesGroupModelPatterns(a.Models, model)
+}
+
+// modelMatchesGroupModelPatterns 判断客户端模型名是否命中任一条目：不区分大小写，
+// 末尾 * 为前缀匹配，模型名先展开为与分组白名单相同的候选形式。
+// 分组白名单（放行）与用户在分组内的禁用模型（拒绝）共用这套规则。
+func modelMatchesGroupModelPatterns(patterns []string, model string) bool {
 	candidates := groupModelAllowlistCandidates(model)
-	for _, entry := range a.Models {
+	for _, entry := range patterns {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue

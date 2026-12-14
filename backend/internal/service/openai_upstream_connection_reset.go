@@ -124,8 +124,10 @@ func openAIUpstreamResetRetryAllowed(
 		// would send an empty/partial payload and bill a second broken attempt.
 		return false
 	}
-	if clientCtx != nil && clientCtx.Err() != nil {
-		return false
+	if clientCtx != nil {
+		if clientCtx.Err() != nil {
+			return false
+		}
 	}
 	if IsResponseCommitted(c) {
 		return false

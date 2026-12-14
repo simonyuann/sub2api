@@ -21,6 +21,18 @@ type OAuthRefreshExecutor interface {
 	CacheKey(account *Account) string
 }
 
+// refreshContextErr also checks the clock: a deadline can pass before the
+// context's timer callback is scheduled and updates Err.
+func refreshContextErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // GrokOAuthRefreshSuccessRepository is the persistence boundary for a
 // provider-issued Grok credential rotation. Implementations must compare the
 // complete credential document and proxy used by the upstream attempt, and
@@ -244,7 +256,12 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	if freshAccount.ID != account.ID {
 		return nil, fmt.Errorf("%w: account identity mismatch", errOAuthRefreshAccountRereadFailed)
 	}
-	if !freshAccount.IsActive() {
+	// Error accounts are refreshable only for this exact structured event on
+	// the background path. Request-path refresh cannot reopen failed accounts.
+	recoverable := !requestPath && openAIRecoverableAuthFailure(account) != nil &&
+		reflect.DeepEqual(openAIRecoverableAuthFailure(account), openAIRecoverableAuthFailure(freshAccount)) &&
+		account.ErrorMessage == freshAccount.ErrorMessage
+	if !freshAccount.IsActive() && !recoverable {
 		if requestPath {
 			return nil, fmt.Errorf("%w: account is not active", errOAuthRefreshAccountStateChanged)
 		}
@@ -291,11 +308,11 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		}
 		result := &OAuthRefreshResult{Refreshed: applied, Account: durableAccount}
 		if applied {
-			result.NewCredentials = newCredentials
+			result.NewCredentials = shallowCopyMap(durableAccount.Credentials)
 		}
 		return result, nil
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
+	if ctxErr := refreshContextErr(ctx); ctxErr != nil {
 		// A provider implementation may ignore cancellation and return late
 		// credentials. Never persist them after the attempt/cycle boundary.
 		return nil, ctxErr
@@ -389,12 +406,20 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 			// while the provider call was in flight. Return the durable row so
 			// post-refresh cache publication cannot restore that stale snapshot.
 			freshAccount = durableAccount
-		} else if updateErr := persistAccountCredentials(ctx, api.accountRepo, freshAccount, newCredentials); updateErr != nil {
-			slog.Error("oauth_refresh_update_failed",
-				"account_id", freshAccount.ID,
-				"error", updateErr,
-			)
-			return nil, fmt.Errorf("%w: %v", errOAuthRefreshCredentialPersist, updateErr)
+		} else {
+			current, applied, updateErr := persistOAuthRefreshedCredentials(ctx, api.accountRepo, freshAccount, attemptedAccount, newCredentials)
+			if updateErr != nil {
+				slog.Error("oauth_refresh_update_failed",
+					"account_id", freshAccount.ID,
+					"error", updateErr,
+				)
+				return nil, fmt.Errorf("%w: %w", errOAuthRefreshCredentialPersist, updateErr)
+			}
+			if !applied {
+				return &OAuthRefreshResult{Account: current}, nil
+			}
+			freshAccount = current
+			newCredentials = shallowCopyMap(current.Credentials)
 		}
 	}
 

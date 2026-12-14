@@ -16,6 +16,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 )
 
@@ -58,6 +59,10 @@ type UpstreamModelCatalog struct {
 	Warnings             []UpstreamModelSyncWarning       `json:"warnings,omitempty"`
 	DiscoverySource      string                           `json:"discovery_source,omitempty"`
 	GrokModelDiagnostics *GrokModelDiagnostics            `json:"grok_model_diagnostics,omitempty"`
+	Applied              bool                             `json:"applied,omitempty"`
+	Changed              bool                             `json:"changed,omitempty"`
+	Skipped              string                           `json:"skipped,omitempty"`
+	NextSyncAt           *time.Time                       `json:"next_sync_at,omitempty"`
 }
 
 // upstreamModelListFetchResult is the live model list plus an optional Grok
@@ -213,6 +218,17 @@ func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, a
 	return models, err
 }
 
+func visibleUpstreamModelIDs(account *Account, models []string) []string {
+	filtered := make([]string, 0, len(models))
+	models = nativeCNScopedModelIDs(account, models)
+	for _, model := range models {
+		if !isHiddenOpenAISubscriptionModel(account, model) {
+			filtered = append(filtered, model)
+		}
+	}
+	return filtered
+}
+
 // SyncUpstreamModelCatalog fetches the account's live model list, enriches
 // missing capability fields from the provider registry used by the upstream,
 // and persists a normalized account snapshot when complete metadata is available.
@@ -223,6 +239,23 @@ func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, a
 // snapshot. When no model is complete, the existing account snapshot is left
 // untouched.
 func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, account *Account) (*UpstreamModelCatalog, error) {
+	_, requiredProxy, err := s.modelCatalogMaintenanceProxy(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	if account != nil && account.OpenAIRequestProxyEnabled() && !requiredProxy {
+		proxyCtx, _, release, err := s.openaiGatewayService.beginOpenAIModelCatalogProxy(ctx, account)
+		if err != nil {
+			return nil, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
+		}
+		defer release()
+		ctx = proxyCtx
+	}
+	// A gateway aggregates providers. Discovery must neither infer provider
+	// capabilities nor write metadata/health state; only explicit apply saves IDs.
+	if account != nil && (account.IsGateway() || account.Platform == PlatformGateway) {
+		return s.fetchWhitelistCatalog(ctx, account)
+	}
 	fetched, err := s.fetchUpstreamModelListWithObservation(ctx, account)
 	var (
 		models          []string
@@ -260,7 +293,21 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 	} else if saveErr := s.saveGrokCatalogObservation(ctx, account, grokObservation); saveErr != nil {
 		return nil, newUpstreamModelSyncInternalError("Failed to save upstream model catalog", saveErr)
 	}
-	catalog := &UpstreamModelCatalog{Models: models, Metadata: make(map[string]UpstreamModelMetadata)}
+	var page struct {
+		HasMore       bool   `json:"has_more"`
+		NextPageToken string `json:"nextPageToken"`
+	}
+	if len(body) > 0 && json.Unmarshal(body, &page) == nil && (page.HasMore || page.NextPageToken != "") {
+		return skippedUpstreamModelSync("unverified_catalog", nil), nil
+	}
+	models = visibleUpstreamModelIDs(account, models)
+	catalog := &UpstreamModelCatalog{Models: models, Metadata: make(map[string]UpstreamModelMetadata), DiscoverySource: "upstream"}
+	if !liveListAvailable {
+		// Every provider can use configured IDs when its list endpoint is absent.
+		// Callers must distinguish that fallback from an authoritative live list
+		// before replacing the account's model declaration.
+		catalog.DiscoverySource = "configured_fallback"
+	}
 	if account != nil && account.IsGrok() {
 		if grokObservation != nil && grokObservation.Attempt.Status == grokCatalogStatusConfiguredFallback {
 			catalog.DiscoverySource = "configured_fallback"
@@ -338,10 +385,24 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 		}
 		snapshot := UpstreamModelMetadataSnapshot{
 			Source:   source,
-			SyncedAt: time.Now().UTC().Format(time.RFC3339),
+			SyncedAt: time.Now().UTC().Format(time.RFC3339Nano),
 			Models:   completeMetadata,
 		}
-		if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{UpstreamModelMetadataExtraKey: snapshot}); err != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if writer, ok := s.accountRepo.(interface {
+			UpdateUpstreamModelMetadataIfUnchanged(context.Context, *Account, UpstreamModelMetadataSnapshot) (bool, error)
+		}); ok {
+			applied, err := writer.UpdateUpstreamModelMetadataIfUnchanged(ctx, account, snapshot)
+			if err != nil {
+				return nil, newUpstreamModelSyncInternalError("Failed to save upstream model metadata", err)
+			}
+			if !applied {
+				catalog.Skipped = "account_changed"
+				return catalog, nil
+			}
+		} else if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{UpstreamModelMetadataExtraKey: snapshot}); err != nil {
 			return nil, newUpstreamModelSyncInternalError("Failed to save upstream model metadata", err)
 		}
 		account.SetUpstreamModelMetadataSnapshot(snapshot)
@@ -359,6 +420,14 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 				Code:    UpstreamModelMetadataIncompleteCode,
 				Message: "Model IDs were synced, but capability metadata is incomplete.",
 			})
+		}
+	}
+	// Capability metadata may be incomplete even when the live ID list is
+	// authoritative. Only that live list can invalidate old quality rejections;
+	// configured-model fallback after an unsupported endpoint must not do so.
+	if liveListAvailable {
+		if err := s.resetSyncedQualityModelRejections(ctx, account, models); err != nil {
+			return nil, newUpstreamModelSyncInternalError("Failed to reset synced quality model rejections", err)
 		}
 	}
 	return catalog, nil
@@ -806,6 +875,12 @@ func (s *AccountTestService) fetchUpstreamModelListWithObservation(ctx context.C
 }
 
 func (s *AccountTestService) fetchUpstreamModelListRequest(ctx context.Context, account *Account) ([]string, []byte, *http.Request, error) {
+	if _, _, err := s.modelCatalogMaintenanceProxy(ctx, account); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, nil, nil, err
+	}
 	if s == nil {
 		return nil, nil, nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
 	}
@@ -816,6 +891,17 @@ func (s *AccountTestService) fetchUpstreamModelListRequest(ctx context.Context, 
 	if account.Platform == PlatformAntigravity && account.Type != AccountTypeAPIKey {
 		models, body, err := s.fetchAntigravityOAuthUpstreamModels(ctx, account)
 		return models, body, nil, err
+	}
+	if account.IsExcelBPSEnabled() && s.openaiGatewayService != nil {
+		response, err := s.openaiGatewayService.FetchOpenAIModelsList(ctx, account)
+		if err != nil {
+			return nil, nil, nil, newUpstreamModelSyncUpstreamError("Excel BPS model discovery failed", err)
+		}
+		models, _, err := extractUpstreamModelCatalog(response.Body, false)
+		if err != nil {
+			return nil, nil, nil, newUpstreamModelSyncUpstreamError("Invalid Excel BPS model catalog", err)
+		}
+		return models, response.Body, nil, nil
 	}
 
 	if s.httpUpstream == nil {
@@ -849,7 +935,19 @@ func (s *AccountTestService) fetchUpstreamModelListRequest(ctx context.Context, 
 		return nil, nil, req, newUpstreamModelSyncUpstreamError("Upstream model list response was not valid JSON", err)
 	}
 	if len(models) == 0 {
-		return nil, nil, req, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", nil)
+		var envelope map[string]json.RawMessage
+		_ = json.Unmarshal(body, &envelope) // Model extraction already verified JSON syntax.
+		candidates := []json.RawMessage{envelope["data"], envelope["models"]}
+		if strings.HasPrefix(strings.TrimSpace(string(body)), "[") {
+			candidates = append(candidates, body)
+		}
+		for _, raw := range candidates {
+			var entries []json.RawMessage
+			if len(raw) > 0 && json.Unmarshal(raw, &entries) == nil && entries != nil && len(entries) == 0 {
+				return nil, nil, req, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", errUpstreamModelCatalogEmpty)
+			}
+		}
+		return nil, nil, req, newUpstreamModelSyncUpstreamError("Upstream returned an unrecognized model catalog", nil)
 	}
 
 	return models, body, req, nil
@@ -988,7 +1086,7 @@ func listVertexGeminiPublisherModels(location string, fetchPage func(page int, l
 		pageToken = strings.TrimSpace(response.NextPageToken)
 		if pageToken == "" {
 			if len(models) == 0 {
-				return nil, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", nil)
+				return nil, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", errUpstreamModelCatalogEmpty)
 			}
 			return dedupeAndSortModelIDs(models), nil
 		}
@@ -1000,7 +1098,30 @@ func listVertexGeminiPublisherModels(location string, fetchPage func(page int, l
 }
 
 func (s *AccountTestService) buildUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
+	if account.UsesGeminiUpstreamBridge() {
+		if err := ValidateGeminiUpstreamProtocol(account.Platform, account.Type, account.Credentials); err != nil {
+			return nil, err
+		}
+		protocol := account.resolveGeminiUpstreamProtocol(APIProtocolGemini)
+		view := *account
+		view.Credentials = make(map[string]any, len(account.Credentials))
+		for key, value := range account.Credentials {
+			view.Credentials[key] = value
+		}
+		view.Credentials["api_protocol"] = protocol
+		view.Credentials["base_url"] = account.geminiProtocolBaseURL(protocol)
+		if protocol == APIProtocolGemini {
+			return s.buildGeminiUpstreamModelsRequest(ctx, &view)
+		}
+		if protocol == APIProtocolAnthropic {
+			return s.buildAnthropicUpstreamModelsRequest(ctx, &view)
+		}
+		return s.buildOpenAIUpstreamModelsRequest(ctx, &view)
+	}
+
 	switch {
+	case account.IsGateway() || account.Platform == PlatformGateway:
+		return s.buildGatewayUpstreamModelsRequest(ctx, account)
 	case account.Platform == PlatformAntigravity:
 		return s.buildAntigravityAPIKeyModelsRequest(ctx, account)
 	case account.IsGrok():
@@ -1017,6 +1138,26 @@ func (s *AccountTestService) buildUpstreamModelsRequest(ctx context.Context, acc
 			fmt.Sprintf("Unsupported platform for upstream model sync: %s", account.Platform), nil,
 		)
 	}
+}
+
+func (s *AccountTestService) buildGatewayUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
+	if err := ValidateGatewayAccountIdentity(account.Platform, account.Type, account.Credentials); err != nil {
+		return nil, newUpstreamModelSyncConfigError("Invalid gateway account credentials", err)
+	}
+	if account.ProxyID != nil && *account.ProxyID > 0 && account.Proxy == nil {
+		return nil, newUpstreamModelSyncConfigError("Selected proxy is unavailable", nil)
+	}
+	baseURL, err := s.validateUpstreamBaseURL(account.GetCredential("base_url"))
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError("Invalid gateway base URL", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildV1ModelsURL(baseURL), nil)
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError("Invalid gateway model list URL", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(account.GetCredential("api_key")))
+	return req, nil
 }
 
 func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
@@ -1097,7 +1238,7 @@ func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context,
 			}
 		}
 	}
-	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
+	account.ApplyHeaderOverridesWithContext(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return req, nil
 }
 
@@ -1168,7 +1309,7 @@ func (s *AccountTestService) buildAnthropicUpstreamModelsRequest(ctx context.Con
 		setAnthropicAPIKeyAuthHeader(req.Header, account, apiKeyAuthToken, normalizedBaseURL)
 	}
 	// 账号级请求头覆写：模型列表探测与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
+	account.ApplyHeaderOverridesWithContext(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return req, nil
 }
 
@@ -1216,7 +1357,37 @@ func (s *AccountTestService) buildOpenAIUpstreamModelsRequest(ctx context.Contex
 	if account.IsOpenAIOAuth() {
 		return s.buildOpenAIOAuthUpstreamModelsRequest(ctx, account)
 	}
-	return buildOpenAIAPIKeyModelsRequest(ctx, account, s.validateUpstreamBaseURL)
+	// Codex content negotiation is specific to OpenAI API-key providers. Other
+	// OpenAI-compatible platforms reuse this builder for ordinary /v1/models
+	// discovery and must not receive Codex-only query parameters or headers.
+	if account.Platform != PlatformOpenAI || isOpenCodeZenBaseURL(account.GetOpenAIFormatBaseURL()) {
+		return buildOpenAIAPIKeyModelsRequest(ctx, account, s.validateUpstreamBaseURL)
+	}
+	return buildOpenAIAPIKeyCodexModelsRequest(ctx, account, s.validateUpstreamBaseURL)
+}
+
+func isOpenCodeZenBaseURL(raw string) bool {
+	return modelRegistryHostname(raw) == "opencode.ai"
+}
+
+// buildOpenAIAPIKeyCodexModelsRequest is used by administrator model sync.
+// OpenAI-compatible providers may expose a richer Codex manifest when the
+// caller negotiates the Codex representation; keep this separate from the
+// ordinary /v1/models request used by OpenAI list compatibility endpoints.
+func buildOpenAIAPIKeyCodexModelsRequest(ctx context.Context, account *Account, validateBaseURL func(string) (string, error)) (*http.Request, error) {
+	req, err := buildOpenAIAPIKeyModelsRequest(ctx, account, validateBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	query := req.URL.Query()
+	query.Set("client_version", CodexCanonicalClientVersion())
+	query.Set("format", "codex")
+	req.URL.RawQuery = query.Encode()
+	identity := resolveCodexOutboundIdentity("")
+	req.Header.Set("Originator", identity.originator)
+	req.Header.Set("User-Agent", identity.userAgent)
+	req.Header.Set("Version", identity.version)
+	return req, nil
 }
 
 // buildOpenAIAPIKeyModelsRequest is shared by admin discovery and public model
@@ -1253,7 +1424,7 @@ func buildOpenAIAPIKeyModelsRequest(ctx context.Context, account *Account, valid
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	// 账号级请求头覆写：模型列表探测与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
+	account.ApplyHeaderOverridesWithContext(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return req, nil
 }
 
@@ -1314,7 +1485,7 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 	req.Header.Set("User-Agent", identity.userAgent)
 	req.Header.Set("Version", identity.version)
 	setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
-	credentialAccount.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
+	credentialAccount.ApplyHeaderOverridesWithContext(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
 	return req, nil
 }
@@ -1396,7 +1567,7 @@ func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Con
 		return nil, nil, newUpstreamModelSyncUpstreamError("Failed to fetch Antigravity available models", err)
 	}
 	if modelsResp == nil || len(modelsResp.Models) == 0 {
-		return nil, nil, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", nil)
+		return nil, nil, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", errUpstreamModelCatalogEmpty)
 	}
 
 	models := make([]string, 0, len(modelsResp.Models))
@@ -1410,7 +1581,58 @@ func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Con
 	return dedupeAndSortModelIDs(models), body, nil
 }
 
-func (s *AccountTestService) doUpstreamModelsRequest(req *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+// A catalog refresh owns one healthy exit for the lifetime of the upstream read.
+func (s *OpenAIGatewayService) beginOpenAIModelCatalogProxy(ctx context.Context, account *Account) (context.Context, string, func(), error) {
+	noop := func() {}
+	unavailable := func() (context.Context, string, func(), error) {
+		return ctx, "", noop, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_PROXY_UNAVAILABLE", "No selected OpenAI proxy is available; direct fallback is disabled")
+	}
+	if s == nil || s.proxyRepo == nil || account == nil {
+		return unavailable()
+	}
+	if account.AuthConnectionID != "" || account.HasManagedOpenAIConnections() {
+		_, err := resolveOpenAIMaintenanceProxy(ctx, account, s.proxyRepo)
+		return ctx, "", noop, err
+	}
+	next, release, err := s.beginOpenAIRequestProxy(ctx, nil, account)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx, "", noop, ctx.Err()
+		}
+		return unavailable()
+	}
+	proxyURL, err := resolveOpenAIMaintenanceProxy(next, account, s.proxyRepo)
+	if err != nil {
+		release()
+		return ctx, "", noop, err
+	}
+	return next, proxyURL, release, nil
+}
+
+func (s *AccountTestService) doUpstreamModelsRequest(req *http.Request, proxyURL string, account *Account) (result *http.Response, resultErr error) {
+	savedProxy, required, err := s.modelCatalogMaintenanceProxy(req.Context(), account)
+	if err != nil {
+		return nil, err
+	}
+	if required {
+		proxyURL = savedProxy
+	}
+	if account.OpenAIRequestProxyEnabled() && !required {
+		ctx, selected, release, err := s.openaiGatewayService.beginOpenAIModelCatalogProxy(req.Context(), account)
+		if err != nil {
+			return nil, err
+		}
+		route, _ := openAIRequestProxyFromContext(ctx, account.ID)
+		req, err = route.bind(req.WithContext(ctx))
+		if err != nil {
+			release()
+			return nil, err
+		}
+		proxyURL = selected
+		defer func() {
+			route.complete(req.Context(), result, resultErr, release)
+		}()
+	}
 	if s.tlsFPProfileService == nil {
 		return s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, nil)
 	}
@@ -1602,6 +1824,9 @@ func upstreamMetadataFromCapabilityEntry(modelID string, entry upstreamModelCapa
 	if len(levels) == 0 && entry.SupportsThinking != nil && *entry.SupportsThinking {
 		level := "high"
 		fixedLevel := normalizeReasoningLevel(modelID[strings.LastIndex(modelID, "-")+1:])
+		if fixedLevel == "ultra" || fixedLevel == "persistent" {
+			fixedLevel = ""
+		}
 		if fixedLevel != "" && fixedLevel != "none" {
 			level = fixedLevel
 		} else if entry.ThinkingBudget != nil {
@@ -1723,7 +1948,7 @@ func normalizeReasoningLevel(level string) string {
 		return "none"
 	case "extra-high", "extra_high":
 		return "xhigh"
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent":
 		return level
 	default:
 		return ""
@@ -1845,4 +2070,40 @@ func dedupeAndSortModelIDs(models []string) []string {
 	}
 	sort.Strings(result)
 	return result
+}
+
+// Reuse the shared production maintenance policy and reject unsupported
+// routes. Deliberately re-read at transport time:
+// an account snapshot may predate a newly required durable proxy binding.
+func (s *AccountTestService) modelCatalogMaintenanceProxy(ctx context.Context, account *Account) (string, bool, error) {
+	if s == nil || account == nil || !account.IsOpenAIOAuth() {
+		return "", false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if _, ok := s.accountRepo.(oauthMaintenanceProxyResolver); !ok {
+		// Older external repositories cannot verify a required persisted binding.
+		// Never silently degrade that configuration to a direct request.
+		config, err := s.settingService.GetOAuthAutoConfig(ctx)
+		if err != nil {
+			return "", true, ErrOAuthInitialProxyUnavailable
+		}
+		if account.RequireInitialProxy() || (config.Enabled && config.Platform == PlatformOpenAI && config.AutoProxyEnabled) {
+			return "", true, ErrOAuthInitialProxyUnavailable
+		}
+	}
+	proxyURL, required, err := requiredOAuthMaintenanceProxy(ctx, account, s.accountRepo)
+	if err != nil {
+		return "", required, err
+	}
+	if required {
+		if strings.TrimSpace(proxyURL) == "" {
+			return "", true, ErrOAuthInitialProxyUnavailable
+		}
+		if account.IsExcelBPSEnabled() || account.AuthConnectionID != "" || account.HasManagedOpenAIConnections() {
+			return "", true, ErrOAuthInitialProxyRouteConflict
+		}
+	}
+	return proxyURL, required, nil
 }

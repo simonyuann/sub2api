@@ -22,6 +22,22 @@ func TestFilterSchedulerCredentialsKeepsSubscriptionPlanType(t *testing.T) {
 	require.NotContains(t, filtered, "refresh_token")
 }
 
+func TestFilterSchedulerCredentialsOmitsCodexTicketIdentity(t *testing.T) {
+	filtered := filterSchedulerCredentials(map[string]any{
+		"plan_type":          "plus",
+		"chatgpt_account_id": "acc-1",
+		"email":              "user@example.com",
+		"access_token":       "secret-access-token",
+		"refresh_token":      "secret-refresh-token",
+	})
+
+	require.Equal(t, "plus", filtered["plan_type"])
+	require.NotContains(t, filtered, "chatgpt_account_id")
+	require.NotContains(t, filtered, "email")
+	require.NotContains(t, filtered, "access_token")
+	require.NotContains(t, filtered, "refresh_token")
+}
+
 func TestFilterSchedulerCredentialsKeepsGeminiExplicitCacheKeys(t *testing.T) {
 	filtered := filterSchedulerCredentials(map[string]any{
 		"api_key":              "k",
@@ -45,14 +61,18 @@ func TestSchedulerMetadataAccountKeepsOpenAISubscriptionIdentity(t *testing.T) {
 		Platform: service.PlatformOpenAI,
 		Type:     service.AccountTypeOAuth,
 		Credentials: map[string]any{
-			"plan_type":    "plus",
-			"access_token": "secret-access-token",
+			"plan_type":          "plus",
+			"chatgpt_account_id": "acc-1",
+			"email":              "user@example.com",
+			"access_token":       "secret-access-token",
 		},
 	}
 
 	metadata := buildSchedulerMetadataAccount(account)
 
 	require.True(t, metadata.IsOpenAIChatGPTSubscription())
+	require.Empty(t, metadata.GetCredential("chatgpt_account_id"))
+	require.Empty(t, metadata.GetCredential("email"))
 	require.Empty(t, metadata.GetCredential("access_token"))
 }
 
@@ -154,4 +174,17 @@ func TestSchedulerMetadataAccountDropsInvalidUpstreamBillingProbe(t *testing.T) 
 
 		require.NotContains(t, metadata.Extra, service.UpstreamBillingProbeExtraKey)
 	}
+}
+
+func TestSchedulerMetadataPreservesOpenAIPoolWeight(t *testing.T) {
+	account := service.Account{
+		ID: 1, Platform: service.PlatformOpenAI,
+		Extra: map[string]any{service.OpenAIPoolWeightExtraKey: 3, "private_test_note": "not needed for selection"},
+	}
+	_, meta, err := marshalSchedulerCacheAccount(account)
+	require.NoError(t, err)
+	var projected service.Account
+	require.NoError(t, json.Unmarshal(meta, &projected))
+	require.Equal(t, account.OpenAIPoolWeight(), projected.OpenAIPoolWeight())
+	require.NotContains(t, projected.Extra, "private_test_note")
 }

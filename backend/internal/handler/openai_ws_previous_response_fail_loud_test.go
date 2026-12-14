@@ -69,7 +69,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameStickyMissFailsLoudlyWithPreviousRes
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCacheSvc.Stop)
 	gatewaySvc := service.NewOpenAIGatewayService(
-		accountRepo,
+		accountRepo, nil,
 		nil, nil, nil, nil, nil, nil,
 		cfg,
 		nil, nil,
@@ -97,7 +97,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameStickyMissFailsLoudlyWithPreviousRes
 		maxAccountSwitches:  2,
 	}
 
-	apiKey := &service.APIKey{
+	apiKey := &service.APIKey{AllowLongContext: true,
 		ID:      1811,
 		GroupID: &groupID,
 		User:    &service.User{ID: 1711, Status: service.StatusActive},
@@ -232,7 +232,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameStickyHitContinuesWithPreviousRespon
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCacheSvc.Stop)
 	gatewaySvc := service.NewOpenAIGatewayService(
-		accountRepo,
+		accountRepo, nil,
 		nil, nil, nil, nil, nil, nil,
 		cfg,
 		nil, nil,
@@ -260,7 +260,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameStickyHitContinuesWithPreviousRespon
 		maxAccountSwitches:  2,
 	}
 
-	apiKey := &service.APIKey{
+	apiKey := &service.APIKey{AllowLongContext: true,
 		ID:      1812,
 		GroupID: &groupID,
 		User:    &service.User{ID: 1712, Status: service.StatusActive},

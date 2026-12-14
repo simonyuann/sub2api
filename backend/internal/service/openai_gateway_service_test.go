@@ -59,6 +59,15 @@ func (r *snapshotUpdateAccountRepo) UpdateExtra(ctx context.Context, id int64, u
 	return nil
 }
 
+func (r stubOpenAIAccountRepo) GetOpenAITurnAdmission(ctx context.Context, id int64) (*Account, *Account, error) {
+	account, err := r.GetByID(ctx, id)
+	var parent *Account
+	if err == nil && account != nil && account.IsShadow() {
+		parent, err = r.GetByID(ctx, *account.ParentAccountID)
+	}
+	return account, parent, err
+}
+
 func (r stubOpenAIAccountRepo) GetByID(ctx context.Context, id int64) (*Account, error) {
 	for i := range r.accounts {
 		if r.accounts[i].ID == id {
@@ -349,6 +358,7 @@ func TestOpenAIGatewayService_GenerateSessionHash_Priority(t *testing.T) {
 	c.Request.Header.Set("session_id", "sess-123")
 	c.Request.Header.Set("conversation_id", "conv-456")
 	h1 := svc.GenerateSessionHash(c, bodyWithKey)
+	require.Equal(t, h1, c.GetString("openai_auth_connection_session_hash"), "header sessions must pin managed authorization connections")
 	if h1 == "" {
 		t.Fatalf("expected non-empty hash")
 	}
@@ -356,6 +366,7 @@ func TestOpenAIGatewayService_GenerateSessionHash_Priority(t *testing.T) {
 	// 2) conversation_id used when session_id absent
 	c.Request.Header.Del("session_id")
 	h2 := svc.GenerateSessionHash(c, bodyWithKey)
+	require.Equal(t, h2, c.GetString("openai_auth_connection_session_hash"))
 	if h2 == "" {
 		t.Fatalf("expected non-empty hash")
 	}
@@ -762,7 +773,7 @@ func (c *stubGatewayCache) GetSessionAccountID(ctx context.Context, groupID int6
 	if id, ok := c.sessionBindings[sessionHash]; ok {
 		return id, nil
 	}
-	return 0, errors.New("not found")
+	return 0, ErrStickySessionNotFound
 }
 
 func (c *stubGatewayCache) SetSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, ttl time.Duration) error {
@@ -1282,7 +1293,7 @@ func TestOpenAISelectAccountWithLoadAwareness_StickyWaitPlan(t *testing.T) {
 	}
 }
 
-func TestOpenAISelectAccountWithLoadAwareness_StickyCapacitySpilloverKeepsBinding(t *testing.T) {
+func TestOpenAISelectAccountWithLoadAwareness_StickyCapacitySpilloverRebindsReplacement(t *testing.T) {
 	sessionHash := "sticky-spillover"
 	groupID := int64(1)
 	repo := stubOpenAIAccountRepo{
@@ -1317,9 +1328,21 @@ func TestOpenAISelectAccountWithLoadAwareness_StickyCapacitySpilloverKeepsBindin
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.NotNil(t, selection.Account)
-	require.Equal(t, int64(2), selection.Account.ID, "capacity spillover should use the other account for this request")
+	require.Equal(t, int64(2), selection.Account.ID, "capacity spillover should use the available peer")
 	require.True(t, selection.Acquired)
-	require.Equal(t, int64(1), cache.sessionBindings["openai:"+sessionHash], "capacity spillover must not migrate the durable sticky binding")
+	require.Equal(t, int64(2), cache.sessionBindings["openai:"+sessionHash], "successful spillover should migrate the durable sticky binding")
+	if selection.ReleaseFunc != nil {
+		selection.ReleaseFunc()
+	}
+
+	concurrencyCache.acquireResults[1] = true
+	concurrencyCache.waitCounts[1] = 0
+	concurrencyCache.loadMap[1].LoadRate = 0
+	selection, err = svc.SelectAccountWithLoadAwareness(context.Background(), &groupID, sessionHash, "gpt-4", nil)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.Equal(t, int64(2), selection.Account.ID, "original account recovery must not undo a completed migration")
+	require.True(t, selection.stickySessionHit)
 	if selection.ReleaseFunc != nil {
 		selection.ReleaseFunc()
 	}
@@ -1696,11 +1719,14 @@ func TestOpenAIStreamingReadErrorBeforeOutputReturnsFailover(t *testing.T) {
 		Header:     http.Header{"X-Request-Id": []string{"rid-disconnect"}},
 	}
 
-	_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI, Name: "acc"}, time.Now(), "model", "model")
+	_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Name: "acc"}, time.Now(), "model", "model")
 	require.Error(t, err)
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
 	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+	require.True(t, failoverErr.RetryableOnSameAccount)
+	require.True(t, failoverErr.RequestScopedTransient)
+	require.Equal(t, GatewayFailureScopeRequest, failoverErr.Scope)
 	require.False(t, c.Writer.Written())
 	require.Empty(t, rec.Body.String())
 }
@@ -1732,6 +1758,14 @@ func TestOpenAIStreamingReadErrorAfterOutputUsesResponsesErrorSchema(t *testing.
 			require.NotContains(t, body, "stream ID")
 			require.NotContains(t, body, "response.completed")
 			require.NotContains(t, body, "[DONE]")
+			if tc.code == OpenAIUpstreamHTTP2StreamErrorCode {
+				require.Equal(t, 1, strings.Count(body, "event: response.failed\n"))
+				require.Contains(t, body, "INTERNAL_ERROR")
+				require.Contains(t, body, "Do not automatically retry")
+				require.NotContains(t, body, "event: error\n")
+				require.True(t, IsResponseCommitted(c))
+				return
+			}
 			require.Equal(t, 1, strings.Count(body, "event: error\n"))
 			require.True(t, IsResponseCommitted(c), "the handler must not append another failure")
 			var events []gjson.Result
@@ -3211,6 +3245,28 @@ func TestOpenAIBuildUpstreamRequestOpenAIPassthroughPreservesCompactPath(t *test
 	require.Empty(t, req.Header.Get("OpenAI-Beta"), "Codex OAuth HTTP must not synthesize the legacy responses beta header")
 	require.NotEmpty(t, req.Header.Get("Session_Id"))
 	require.Equal(t, HTTPUpstreamProfileOpenAI, HTTPUpstreamProfileFromContext(req.Context()))
+}
+
+func TestOpenAIBuildersMarkCodexHTTPRequests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	for _, typ := range []string{AccountTypeOAuth, AccountTypeSetupToken, AccountTypeAPIKey} {
+		t.Run(typ, func(t *testing.T) {
+			const token = "fixture"
+			body := []byte(`{"model":"gpt-5"}`)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			account := &Account{Platform: PlatformOpenAI, Type: typ, Credentials: map[string]any{"chatgpt_account_id": "fixture"}}
+			native, err := svc.buildUpstreamRequest(c.Request.Context(), c, account, body, token, true, "", true)
+			require.NoError(t, err)
+			passthrough, err := svc.buildUpstreamRequestOpenAIPassthrough(c.Request.Context(), c, account, body, token)
+			require.NoError(t, err)
+			for _, req := range []*http.Request{native, passthrough} {
+				require.Equal(t, typ != AccountTypeAPIKey, IsOpenAICodexHTTPRequest(req.Context()))
+				require.Equal(t, typ != AccountTypeAPIKey, req.URL.String() == chatgptCodexURL)
+			}
+		})
+	}
 }
 
 func TestOpenAIBuildUpstreamRequestOpenAIPassthroughPreservesExplicitAPIKeyBetaHeader(t *testing.T) {

@@ -135,32 +135,17 @@ func TestResolveCompositeModelOwnershipFlagsOpenAIGatewayOAuthClaimants(t *testi
 	}
 	svc := &GatewayService{accountRepo: repo}
 
-	// composite 归属模型下跨平台声明返回稳定候选池（去重升序）而非裸 Ambiguous；
-	// 只有 OpenAI 网关族的 OAuth 声明方会被标记 OpenAIGatewayOAuthClaimed。
 	withOAuth, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "gpt-6-astra")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{
-		Matched:                   true,
-		CandidatePlatforms:        []string{PlatformDeepseek, PlatformOpenAI},
-		RequiredClaimStrength:     CompositeClaimExplicit,
-		OpenAIGatewayOAuthClaimed: true,
-	}, withOAuth)
+	require.Equal(t, CompositeModelOwnership{Matched: true, OpenAIGatewayOAuthClaimed: true, CandidatePlatforms: []string{PlatformDeepseek, PlatformOpenAI}, RequiredClaimStrength: CompositeClaimExplicit}, withOAuth)
 
 	apiKeyOnly, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "apikey-only")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{
-		Matched:               true,
-		CandidatePlatforms:    []string{PlatformDeepseek, PlatformOpenAI},
-		RequiredClaimStrength: CompositeClaimExplicit,
-	}, apiKeyOnly)
+	require.Equal(t, CompositeModelOwnership{Matched: true, CandidatePlatforms: []string{PlatformDeepseek, PlatformOpenAI}, RequiredClaimStrength: CompositeClaimExplicit}, apiKeyOnly)
 
 	anthropicFamily, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "claude-opus-4-8")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{
-		Matched:               true,
-		CandidatePlatforms:    []string{PlatformAnthropic, PlatformAntigravity},
-		RequiredClaimStrength: CompositeClaimExplicit,
-	}, anthropicFamily)
+	require.Equal(t, CompositeModelOwnership{Matched: true, CandidatePlatforms: []string{PlatformAnthropic, PlatformAntigravity}, RequiredClaimStrength: CompositeClaimExplicit}, anthropicFamily)
 }
 
 func TestNewGatewayServiceWiresCompositeModelOwnershipResolver(t *testing.T) {
@@ -280,9 +265,10 @@ func TestDetectModelPlatform(t *testing.T) {
 			ok:       true,
 		},
 		{
-			name:  "ollama-cloud qwen stays unmatched (intentional: fail closed)",
-			model: "qwen3.5:397b",
-			ok:    false,
+			name:     "qwen model resolves to registered Qwen platform",
+			model:    "qwen3.5:397b",
+			platform: PlatformQwen,
+			ok:       true,
 		},
 	}
 
@@ -317,13 +303,13 @@ func TestCompositeGroupSchedulerHasAllCanonicalPlatformBuckets(t *testing.T) {
 		platforms = append(platforms, platform)
 	}
 	require.ElementsMatch(t,
-		[]string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline, PlatformOllamaCloud},
+		[]string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline, PlatformMistral, PlatformQwen, PlatformMiMo, PlatformDoubao, PlatformHunyuan, PlatformOllamaCloud},
 		platforms,
 	)
 }
 
 func TestCompositeConcretePlatformsIncludeCNProviders(t *testing.T) {
-	for _, platform := range []string{PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline} {
+	for _, platform := range []string{PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline, PlatformMistral, PlatformQwen, PlatformMiMo, PlatformDoubao, PlatformHunyuan} {
 		require.True(t, isConcreteRequestPlatform(platform))
 		require.True(t, canCopyAccountsFromGroupPlatform(PlatformComposite, platform))
 	}

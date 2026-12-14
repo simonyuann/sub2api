@@ -16,6 +16,26 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
+// IsLoginRateLimitEnabled defaults to enabled unless explicitly disabled.
+// Read directly from the database so disabling login limits does not depend on
+// Redis or a stale process cache, and takes effect on the next login request.
+func (s *SettingService) IsLoginRateLimitEnabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return true
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyLoginRateLimitEnabled)
+	return err != nil || value != "false"
+}
+
+// IsRegistrationIPLimitEnabled keeps the signup quota unless explicitly disabled.
+func (s *SettingService) IsRegistrationIPLimitEnabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return true
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyRegistrationIPLimitEnabled)
+	return err != nil || value != "false"
+}
+
 // IsRegistrationEnabled 检查是否开放注册
 func (s *SettingService) IsRegistrationEnabled(ctx context.Context) bool {
 	value, err := s.settingRepo.GetValue(ctx, SettingKeyRegistrationEnabled)
@@ -33,6 +53,13 @@ func (s *SettingService) IsEmailVerifyEnabled(ctx context.Context) bool {
 		return false
 	}
 	return value == "true"
+}
+
+// IsRegistrationEmailAliasBlockEnabled defaults to enabled for missing settings
+// (including existing deployments) and read errors. Only explicit false disables it.
+func (s *SettingService) IsRegistrationEmailAliasBlockEnabled(ctx context.Context) bool {
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyRegistrationEmailAliasBlockEnabled)
+	return err != nil || value != "false"
 }
 
 // IsRegistrationEmailDomainQuotaEnabled 检查白名单非空时是否放行非白名单域名限量注册。
@@ -88,6 +115,15 @@ func (s *SettingService) IsAffiliateEnabled(ctx context.Context) bool {
 		return false // 默认关闭
 	}
 	return value == "true"
+}
+
+// IsAgentResellerEnabled controls agent invite attribution, group pricing and consumption settlements.
+func (s *SettingService) IsAgentResellerEnabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return false
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyAgentResellerEnabled)
+	return err == nil && value == "true"
 }
 
 // IsAffiliateAdminRechargeEnabled reports whether admin balance

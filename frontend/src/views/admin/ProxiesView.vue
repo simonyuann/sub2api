@@ -1,8 +1,35 @@
 <template>
   <AppLayout>
     <TablePageLayout>
-      <template #filters>
+      <template #actions>
+        <div class="flex flex-wrap gap-2" role="group" :aria-label="t('admin.proxies.managementSections')">
+          <button v-for="tab in managementTabs" :key="tab.key" type="button"
+            class="btn" :class="activeManagementTab === tab.key ? 'btn-primary' : 'btn-secondary'"
+            :aria-pressed="activeManagementTab === tab.key" @click="selectManagementTab(tab.key)">
+            {{ t(tab.label) }}
+          </button>
+        </div>
+      </template>
+      <template v-if="isProxyList" #filters>
+        <section class="mb-3 space-y-2 rounded-xl border border-gray-200 p-3 dark:border-dark-700" data-testid="oauth-pool-management">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="font-medium">{{ oauthPoolLoading ? t('common.loading') : t('autoConfig.oauthPool.summary', { count: oauthPoolIds.length }) }}</h2>
+              <NewFeatureBadge :notice-id="NEW_FEATURE_NOTICES.oauthProxyPoolManagement" :user-id="authStore.user?.id" />
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <button v-if="activeManagementTab === 'proxies'" type="button" data-testid="oauth-pool-add" class="btn btn-secondary" :disabled="oauthPoolLoading || oauthPoolSaving || oauthPoolFailed || loading" @click="changePool('add')">{{ t(selectedCount ? 'autoConfig.oauthPool.addSelected' : 'autoConfig.oauthPool.addFiltered') }}</button>
+              <button v-if="missingPoolIds.length" type="button" data-testid="oauth-pool-cleanup" class="btn btn-secondary" :disabled="oauthPoolSaving || oauthPoolLoading || loading" @click="removeMissingPoolMembers">{{ t('autoConfig.oauthPool.removeMissing', { count: missingPoolIds.length }) }}</button>
+              <button type="button" data-testid="oauth-pool-remove" class="btn btn-secondary" :disabled="oauthPoolLoading || oauthPoolSaving || oauthPoolFailed || loading" @click="changePool('remove')">{{ t(selectedCount ? 'autoConfig.oauthPool.removeSelected' : 'autoConfig.oauthPool.removeFiltered') }}</button>
+            </div>
+          </div>
+          <p class="text-xs text-gray-500">{{ t('autoConfig.oauthPool.actionHint') }}</p>
+          <p v-if="oauthPoolFailed" role="alert" class="text-sm text-red-600">{{ t('autoConfig.oauthPool.loadingFailed') }}</p>
+          <p v-if="oauthPoolNotice" role="status" class="text-sm text-emerald-600">{{ oauthPoolNotice }}</p>
+        </section>
         <div class="flex flex-wrap items-center gap-3">
+<NewFeatureBadge v-if="authStore.isAdmin" :notice-id="NEW_FEATURE_NOTICES.proxyExitObservation" :user-id="authStore.user?.id" />
+          <NewFeatureBadge v-if="authStore.isAdmin" :notice-id="NEW_FEATURE_NOTICES.oauthDailyProxyUsage" :user-id="authStore.user?.id" />
           <!-- Left: Search + Filters -->
           <div class="relative w-full sm:w-64">
             <Icon
@@ -88,7 +115,11 @@
       </template>
 
       <template #table>
-        <div ref="proxyTableRef" class="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div v-if="!isProxyList" class="min-h-0 flex-1 overflow-y-auto p-4">
+          <HarvestProxySettings v-if="activeManagementTab === 'harvest'" />
+          <MihomoSettings v-else-if="mihomoSection" :section="mihomoSection" @static-proxies-added="loadProxies" />
+        </div>
+        <div v-show="isProxyList" ref="proxyTableRef" class="flex min-h-0 flex-1 flex-col overflow-hidden">
         <DataTable
           :columns="columns"
           :data="proxies"
@@ -118,8 +149,10 @@
             />
           </template>
 
-          <template #cell-name="{ value }">
+          <template #cell-name="{ value, row }">
             <span class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
+            <span v-if="row.mihomo_node_id" class="badge badge-primary ml-2">Mihomo</span>
+            <span v-if="oauthPoolSet.has(row.id)" class="badge badge-success ml-2" data-testid="oauth-pool-member">{{ t('autoConfig.oauthPool.member') }}</span>
           </template>
 
           <template #cell-protocol="{ value }">
@@ -220,6 +253,10 @@
             </span>
           </template>
 
+          <template #cell-oauth_usage_today="{ row }">
+            <span class="text-sm tabular-nums" :title="t('autoConfig.staticProxy.todayHint')" :data-testid="'oauth-usage-' + row.id">{{ row.oauth_usage_today ?? '—' }}</span>
+          </template>
+
           <template #cell-latency="{ row }">
             <div class="flex flex-col gap-1">
               <span
@@ -242,8 +279,8 @@
                 :title="row.quality_summary || undefined"
               >
                 <span>{{ t('admin.proxies.qualityInline', { grade: row.quality_grade || '-', score: row.quality_score ?? '-' }) }}</span>
-                <span class="badge" :class="qualityOverallClass(row.quality_status)">
-                  {{ qualityOverallLabel(row.quality_status) }}
+                <span class="badge" :class="proxyQualityOverallClass(row.quality_status)">
+                  {{ t(proxyQualityOverallLabelKey(row.quality_status)) }}
                 </span>
               </div>
             </div>
@@ -364,7 +401,7 @@
         </div>
       </template>
 
-      <template #pagination>
+      <template v-if="isProxyList" #pagination>
         <Pagination
           v-if="pagination.total > 0"
           :page="pagination.page"
@@ -532,6 +569,7 @@
             { label: t('admin.proxies.fallbackProxy'), value: 'proxy' },
             { label: t('admin.proxies.fallbackDirect'), value: 'direct' },
           ]" />
+          <p class="input-hint mt-2">{{ t('admin.proxies.fallbackModeHint') }}</p>
         </div>
         <div v-if="createForm.fallback_mode === 'proxy'">
           <label class="input-label">{{ t('admin.proxies.backupProxy') }}</label>
@@ -689,12 +727,12 @@
         </div>
         <div>
           <label class="input-label">{{ t('admin.proxies.protocol') }}</label>
-          <Select v-model="editForm.protocol" :options="protocolSelectOptions" />
+          <Select v-model="editForm.protocol" :options="protocolSelectOptions" :disabled="!!editingProxy?.mihomo_node_id" />
         </div>
         <div class="grid grid-cols-2 gap-4">
           <div>
             <label class="input-label">{{ t('admin.proxies.host') }}</label>
-            <input v-model="editForm.host" type="text" required class="input" />
+            <input v-model="editForm.host" type="text" required class="input" :disabled="!!editingProxy?.mihomo_node_id" />
           </div>
           <div>
             <label class="input-label">{{ t('admin.proxies.port') }}</label>
@@ -705,12 +743,13 @@
               min="1"
               max="65535"
               class="input"
+              :disabled="!!editingProxy?.mihomo_node_id"
             />
           </div>
         </div>
         <div>
           <label class="input-label">{{ t('admin.proxies.username') }}</label>
-          <input v-model="editForm.username" type="text" class="input" />
+          <input v-model="editForm.username" type="text" class="input" :disabled="!!editingProxy?.mihomo_node_id" />
         </div>
         <div>
           <label class="input-label">{{ t('admin.proxies.password') }}</label>
@@ -720,11 +759,13 @@
               :type="editPasswordVisible ? 'text' : 'password'"
               :placeholder="t('admin.proxies.leaveEmptyToKeep')"
               class="input pr-10"
+              :disabled="!!editingProxy?.mihomo_node_id"
               @input="editPasswordDirty = true"
             />
             <button
               type="button"
               class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
+              :disabled="!!editingProxy?.mihomo_node_id"
               @click="editPasswordVisible = !editPasswordVisible"
             >
               <Icon :name="editPasswordVisible ? 'eyeOff' : 'eye'" size="md" />
@@ -765,6 +806,7 @@
             { label: t('admin.proxies.fallbackProxy'), value: 'proxy' },
             { label: t('admin.proxies.fallbackDirect'), value: 'direct' },
           ]" />
+          <p class="input-hint mt-2">{{ t('admin.proxies.fallbackModeHint') }}</p>
         </div>
         <div v-if="editForm.fallback_mode === 'proxy'">
           <label class="input-label">{{ t('admin.proxies.backupProxy') }}</label>
@@ -850,81 +892,12 @@
       @imported="handleDataImported"
     />
 
-    <BaseDialog
+    <ProxyQualityReportDialog
       :show="showQualityReportDialog"
-      :title="t('admin.proxies.qualityReportTitle')"
-      width="normal"
+      :name="qualityReportProxy?.name"
+      :report="qualityReport"
       @close="closeQualityReportDialog"
-    >
-      <div v-if="qualityReport" class="space-y-4">
-        <div class="rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-dark-600 dark:bg-dark-700">
-          <div class="flex items-center justify-between gap-4">
-            <div>
-              <div class="text-sm text-gray-500 dark:text-gray-400">
-                {{ qualityReportProxy?.name || '-' }}
-              </div>
-              <div class="mt-1 text-sm text-gray-700 dark:text-gray-200">
-                {{ qualityReport.summary }}
-              </div>
-            </div>
-            <div class="text-right">
-              <div class="text-2xl font-semibold text-gray-900 dark:text-white">
-                {{ qualityReport.score }}
-              </div>
-              <div class="text-xs text-gray-500 dark:text-gray-400">
-                {{ t('admin.proxies.qualityGrade', { grade: qualityReport.grade }) }}
-              </div>
-            </div>
-          </div>
-          <div class="mt-3 grid grid-cols-2 gap-2 text-xs text-gray-600 dark:text-gray-300">
-            <div>{{ t('admin.proxies.qualityExitIP') }}: {{ qualityReport.exit_ip || '-' }}</div>
-            <div>{{ t('admin.proxies.qualityCountry') }}: {{ qualityReport.country || '-' }}</div>
-            <div>
-              {{ t('admin.proxies.qualityBaseLatency') }}:
-              {{ typeof qualityReport.base_latency_ms === 'number' ? `${qualityReport.base_latency_ms}ms` : '-' }}
-            </div>
-            <div>{{ t('admin.proxies.qualityCheckedAt') }}: {{ new Date(qualityReport.checked_at * 1000).toLocaleString() }}</div>
-          </div>
-        </div>
-
-        <div class="max-h-80 overflow-auto rounded-lg border border-gray-200 dark:border-dark-600">
-          <table class="min-w-full divide-y divide-gray-200 text-sm dark:divide-dark-700">
-            <thead class="bg-gray-50 text-xs uppercase text-gray-500 dark:bg-dark-800 dark:text-dark-400">
-              <tr>
-                <th class="whitespace-nowrap px-3 py-2 text-left">{{ t('admin.proxies.qualityTableTarget') }}</th>
-                <th class="whitespace-nowrap px-3 py-2 text-left">{{ t('admin.proxies.qualityTableStatus') }}</th>
-                <th class="whitespace-nowrap px-3 py-2 text-left">HTTP</th>
-                <th class="whitespace-nowrap px-3 py-2 text-left">{{ t('admin.proxies.qualityTableLatency') }}</th>
-                <th class="px-3 py-2 text-left">{{ t('admin.proxies.qualityTableMessage') }}</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-gray-200 bg-white dark:divide-dark-700 dark:bg-dark-900">
-              <tr v-for="item in qualityReport.items" :key="item.target">
-                <td class="whitespace-nowrap px-3 py-2 text-gray-900 dark:text-white">{{ qualityTargetLabel(item.target) }}</td>
-                <td class="whitespace-nowrap px-3 py-2">
-                  <span class="badge whitespace-nowrap" :class="qualityStatusClass(item.status)">{{ qualityStatusLabel(item.status) }}</span>
-                </td>
-                <td class="whitespace-nowrap px-3 py-2 text-gray-600 dark:text-gray-300">{{ item.http_status ?? '-' }}</td>
-                <td class="whitespace-nowrap px-3 py-2 text-gray-600 dark:text-gray-300">
-                  {{ typeof item.latency_ms === 'number' ? `${item.latency_ms}ms` : '-' }}
-                </td>
-                <td class="px-3 py-2 text-gray-600 dark:text-gray-300">
-                  <span>{{ item.message || '-' }}</span>
-                  <span v-if="item.cf_ray" class="ml-1 text-xs text-gray-400">(cf-ray: {{ item.cf_ray }})</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-      <template #footer>
-        <div class="flex justify-end">
-          <button @click="closeQualityReportDialog" class="btn btn-secondary">
-            {{ t('common.close') }}
-          </button>
-        </div>
-      </template>
-    </BaseDialog>
+    />
 
     <!-- Proxy Accounts Dialog -->
     <BaseDialog
@@ -974,10 +947,19 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
+import NewFeatureBadge from '@/components/common/NewFeatureBadge.vue'
+import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
+import { useAuthStore } from '@/stores/auth'
+
+import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import MihomoSettings from './settings/MihomoSettings.vue'
+import HarvestProxySettings from '@/components/admin/HarvestProxySettings.vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
+import { getAutoConfig, saveOAuthProxyPool } from '@/api/admin/autoConfig'
+import { changeOAuthPool } from '@/utils/oauthProxyPool'
 import type { Proxy, ProxyAccountSummary, ProxyProtocol, ProxyQualityCheckResult } from '@/types'
 import type { Column } from '@/components/common/types'
 import AppLayout from '@/components/layout/AppLayout.vue'
@@ -988,6 +970,7 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import ImportDataModal from '@/components/admin/proxy/ImportDataModal.vue'
+import ProxyQualityReportDialog from '@/components/admin/proxy/ProxyQualityReportDialog.vue'
 import Select from '@/components/common/Select.vue'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -998,7 +981,38 @@ import { useTableSelection } from '@/composables/useTableSelection'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { formatDateTime } from '@/utils/format'
 import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
+import { proxyQualityOverallClass, proxyQualityOverallLabelKey, summarizeProxyQuality } from '@/utils/proxyQuality'
 
+const route = useRoute()
+const router = useRouter()
+const managementTabs = [
+  { key: 'proxies', label: 'admin.proxies.proxyList' },
+  { key: 'oauth', label: 'autoConfig.oauthPool.title' },
+  { key: 'harvest', label: 'admin.settings.gatewayForwarding.codexTicketHarvestProxy' },
+  { key: 'subscriptions', label: 'admin.proxies.subscriptions' },
+  { key: 'dynamic', label: 'admin.proxies.dynamicProxies' },
+  { key: 'nodes', label: 'admin.proxies.nodes' },
+  { key: 'kernel', label: 'admin.proxies.kernelRules' }
+] as const
+type ManagementTab = typeof managementTabs[number]['key']
+function tabFromHash(hash?: string): ManagementTab {
+  if (hash === '#mihomo') return 'subscriptions'
+  return managementTabs.find(tab => '#' + tab.key === hash)?.key || 'proxies'
+}
+const activeManagementTab = ref<ManagementTab>(tabFromHash(route?.hash))
+const isProxyList = computed(() => ['proxies', 'oauth'].includes(activeManagementTab.value))
+const mihomoSection = computed(() => {
+  const tab = activeManagementTab.value
+  return tab !== 'proxies' && tab !== 'oauth' && tab !== 'harvest' ? tab : undefined
+})
+watch(activeManagementTab, () => {
+  if (isProxyList.value) { pagination.page = 1; clearSelectedProxies(); void loadProxies() }
+})
+watch(() => route?.hash, hash => { activeManagementTab.value = tabFromHash(hash) })
+function selectManagementTab(tab: ManagementTab) {
+  activeManagementTab.value = tab
+  if (router) void router.replace({ hash: tab === 'proxies' ? '' : '#' + tab })
+}
 const { t } = useI18n()
 const appStore = useAppStore()
 const { copyToClipboard } = useClipboard()
@@ -1011,6 +1025,7 @@ const columns = computed<Column[]>(() => [
   { key: 'auth', label: t('admin.proxies.columns.auth'), sortable: false },
   { key: 'location', label: t('admin.proxies.columns.location'), sortable: false },
   { key: 'account_count', label: t('admin.proxies.columns.accounts'), sortable: true },
+  { key: 'oauth_usage_today', label: t('autoConfig.staticProxy.todayCount'), sortable: false },
   { key: 'latency', label: t('admin.proxies.columns.latency'), sortable: false },
   { key: 'expiry', label: t('admin.proxies.columns.expiry'), sortable: true },
   { key: 'created_at', label: t('admin.proxies.columns.createdAt'), sortable: true },
@@ -1048,6 +1063,134 @@ const editStatusOptions = computed(() => [
 ])
 
 const proxies = ref<Proxy[]>([])
+const oauthPoolIds = ref<number[]>([])
+const oauthPoolSet = computed(() => new Set(oauthPoolIds.value))
+const oauthPoolLoading = ref(true)
+const oauthPoolFailed = ref(false)
+const oauthPoolSaving = ref(false)
+const oauthPoolNotice = ref('')
+const missingPoolIds = ref<number[]>([])
+let poolCleanupController: AbortController | null = null
+let oauthPoolLoadGeneration = 0
+async function loadOAuthPool() {
+  const generation = ++oauthPoolLoadGeneration
+  oauthPoolLoading.value = true
+  try {
+    const config = await getAutoConfig()
+    if (generation === oauthPoolLoadGeneration) {
+      oauthPoolIds.value = config.static_proxy_ids ?? []
+      oauthPoolFailed.value = false
+    }
+    return config
+  } catch (error) {
+    if (generation === oauthPoolLoadGeneration) oauthPoolFailed.value = true
+    throw error
+  } finally {
+    if (generation === oauthPoolLoadGeneration) oauthPoolLoading.value = false
+  }
+}
+
+// Reject detectable pagination gaps, but offset pages are not a consistent snapshot.
+// Only use returned rows as candidates; absence does not prove a proxy was deleted.
+async function collectPoolScope(query: ReturnType<typeof buildProxyQueryFilters>, signal?: AbortSignal): Promise<Proxy[]> {
+  const result = new Map<number, Proxy>()
+  let expectedTotal: number | undefined
+  for (let page = 1; ; page++) {
+    const batch = await adminAPI.proxies.list(page, 100, query, { signal })
+    if (!Number.isSafeInteger(batch.total) || batch.total < 0 || !Number.isSafeInteger(batch.pages) || batch.pages < 0 ||
+        (expectedTotal !== undefined && batch.total !== expectedTotal)) throw new Error('Proxy list changed; reload before saving')
+    expectedTotal = batch.total
+    for (const proxy of batch.items) result.set(proxy.id, proxy)
+    if (page >= batch.pages) {
+      if (result.size !== expectedTotal) throw new Error('Incomplete proxy list')
+      return [...result.values()]
+    }
+    if (!batch.items.length) throw new Error('Incomplete proxy list')
+  }
+}
+
+async function findMissingPoolMembers(ids: readonly number[], signal: AbortSignal): Promise<Set<number>> {
+  const missing = new Set<number>()
+  // One request per distinct member, with only one in flight; stop on any uncertainty.
+  for (const id of new Set(ids)) {
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+    try {
+      await adminAPI.proxies.getById(id, { signal })
+    } catch (error) {
+      // apiClient normalizes HTTP errors to a top-level numeric status, except cancellations.
+      if (isAbortError(error) || !error || typeof error !== 'object' || !('status' in error) || error.status !== 404) throw error
+      missing.add(id)
+    }
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+  }
+  if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+  return missing
+}
+
+async function removeMissingPoolMembers() {
+  if (oauthPoolSaving.value) return
+  oauthPoolSaving.value = true
+  oauthPoolNotice.value = ''
+  const controller = new AbortController()
+  poolCleanupController = controller
+  try {
+    const config = await loadOAuthPool()
+    const current = config.static_proxy_ids ?? []
+    const missing = await findMissingPoolMembers(current, controller.signal)
+    if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError')
+    if (!missing.size) {
+      await loadProxies()
+      return
+    }
+    const ids = current.filter(id => !missing.has(id))
+    if (config.auto_proxy_enabled && !ids.length) {
+      appStore.showError(t('autoConfig.oauthPool.emptyEnabled')); return
+    }
+    await saveOAuthProxyPool(ids, config.revision)
+    if (controller.signal.aborted) return
+    await loadProxies()
+  } catch (error) {
+    if (!isAbortError(error)) appStore.showError(t('autoConfig.oauthPool.saveFailed'))
+  } finally {
+    poolCleanupController = null
+    oauthPoolSaving.value = false
+  }
+}
+
+async function changePool(action: 'add' | 'remove') {
+  if (oauthPoolSaving.value) return
+  oauthPoolSaving.value = true
+  oauthPoolNotice.value = ''
+  // Freeze the operation scope before awaiting network responses.
+  const selected = new Set(selectedProxyIds.value)
+  const poolOnly = activeManagementTab.value === 'oauth'
+  const query = selected.size ? { ...buildProxyQueryFilters(), search: undefined, protocol: undefined, status: undefined } : buildProxyQueryFilters()
+  try {
+    const config = await loadOAuthPool()
+    const current = config.static_proxy_ids ?? []
+    const candidates = (await collectPoolScope(query)).filter(proxy =>
+      (!selected.size || selected.has(proxy.id)) && (!poolOnly || current.includes(proxy.id)))
+    const ids = changeOAuthPool(current, candidates, action)
+    if (action === 'add' && ids.length === new Set(current).size) {
+      appStore.showError(t('autoConfig.oauthPool.noEligible')); return
+    }
+    if (config.auto_proxy_enabled && !ids.length) {
+      appStore.showError(t('autoConfig.oauthPool.emptyEnabled')); return
+    }
+    const saved = await saveOAuthProxyPool(ids, config.revision)
+    ++oauthPoolLoadGeneration
+    oauthPoolIds.value = saved.static_proxy_ids ?? []
+    oauthPoolFailed.value = false
+    oauthPoolNotice.value = t('autoConfig.oauthPool.saved', { count: oauthPoolIds.value.length })
+    clearSelectedProxies()
+    await loadProxies()
+  } catch {
+    appStore.showError(t('autoConfig.oauthPool.saveFailed'))
+  } finally {
+    oauthPoolSaving.value = false
+  }
+}
+
 const visiblePasswordIds = reactive(new Set<number>())
 const copyMenuProxyId = ref<number | null>(null)
 const loading = ref(false)
@@ -1204,13 +1347,30 @@ const loadProxies = async () => {
   const currentAbortController = new AbortController()
   abortController = currentAbortController
   loading.value = true
+  missingPoolIds.value = []
   try {
-    const response = await adminAPI.proxies.list(
-      pagination.page,
-      pagination.page_size,
-      buildProxyQueryFilters(),
-      { signal: currentAbortController.signal }
-    )
+    const response = await (async () => {
+      if (activeManagementTab.value !== 'oauth') {
+        void loadOAuthPool().catch(() => {})
+        return adminAPI.proxies.list(pagination.page, pagination.page_size, buildProxyQueryFilters(), { signal: currentAbortController.signal })
+      }
+      const config = await loadOAuthPool()
+      const members = new Set(config.static_proxy_ids ?? [])
+      const query = buildProxyQueryFilters()
+      const matches = await collectPoolScope(query, currentAbortController.signal)
+      if (currentAbortController.signal.aborted || abortController !== currentAbortController) throw new DOMException('Aborted', 'AbortError')
+      const existing = new Set(matches.map(proxy => proxy.id))
+      const missing = !query.search && !query.protocol && !query.status
+        ? await findMissingPoolMembers([...members].filter(id => !existing.has(id)), currentAbortController.signal)
+        : new Set<number>()
+      if (currentAbortController.signal.aborted || abortController !== currentAbortController) throw new DOMException('Aborted', 'AbortError')
+      missingPoolIds.value = [...missing]
+      const rows = matches.filter(proxy => members.has(proxy.id))
+      const pages = Math.ceil(rows.length / pagination.page_size)
+      pagination.page = Math.min(pagination.page, Math.max(1, pages))
+      const offset = (pagination.page - 1) * pagination.page_size
+      return { items: rows.slice(offset, offset + pagination.page_size), total: rows.length, pages }
+    })()
     if (currentAbortController.signal.aborted || abortController !== currentAbortController) {
       return
     }
@@ -1479,6 +1639,13 @@ const handleUpdateProxy = async () => {
       expiry_warn_days: editForm.expiry_warn_days,
     }
 
+    if (editingProxy.value.mihomo_node_id) {
+      delete updateData.protocol
+      delete updateData.host
+      delete updateData.port
+      delete updateData.username
+    }
+
     // Only include password if user actually modified the field
     if (editPasswordDirty.value) {
       updateData.password = editForm.password.trim()
@@ -1548,17 +1715,10 @@ const applyQualityLatencyResult = (proxyId: number, result: ProxyQualityCheckRes
   })
 }
 
-const summarizeQualityStatus = (result: ProxyQualityCheckResult): Proxy['quality_status'] => {
-  if (result.challenge_count > 0) return 'challenge'
-  if (result.failed_count > 0) return 'failed'
-  if (result.warn_count > 0) return 'warn'
-  return 'healthy'
-}
-
 const applyQualityResult = (proxyId: number, result: ProxyQualityCheckResult) => {
   const target = proxies.value.find((proxy) => proxy.id === proxyId)
   if (!target) return
-  target.quality_status = summarizeQualityStatus(result)
+  target.quality_status = summarizeProxyQuality(result)
   target.quality_score = result.score
   target.quality_grade = result.grade
   target.quality_summary = result.summary
@@ -1702,20 +1862,6 @@ const closeQualityReportDialog = () => {
   qualityReport.value = null
 }
 
-const qualityStatusClass = (status: string) => {
-  if (status === 'pass') return 'badge-success'
-  if (status === 'warn') return 'badge-warning'
-  if (status === 'challenge') return 'badge-danger'
-  return 'badge-danger'
-}
-
-const qualityStatusLabel = (status: string) => {
-  if (status === 'pass') return t('admin.proxies.qualityStatusPass')
-  if (status === 'warn') return t('admin.proxies.qualityStatusWarn')
-  if (status === 'challenge') return t('admin.proxies.qualityStatusChallenge')
-  return t('admin.proxies.qualityStatusFail')
-}
-
 // 有效期「选天数」⇄ 日历联动:天数自 base 起算(创建=今天;编辑=代理创建日),本地日历日 round-trip 稳定;canonical 仍是 expires_at 日期串
 const EXPIRY_PRESETS = [7, 30, 90, 180]
 const toLocalDateStr = (dt: Date): string => {
@@ -1768,45 +1914,6 @@ const expiryLabel = (row: Proxy): string => {
 
 const expiryBadgeClass = (row: Proxy): string =>
   proxyExpiryBadgeClass(row.expires_at, row.status)
-
-const qualityOverallClass = (status?: string) => {
-  if (status === 'healthy') return 'badge-success'
-  if (status === 'warn') return 'badge-warning'
-  if (status === 'challenge') return 'badge-danger'
-  return 'badge-danger'
-}
-
-const qualityOverallLabel = (status?: string) => {
-  if (status === 'healthy') return t('admin.proxies.qualityStatusHealthy')
-  if (status === 'warn') return t('admin.proxies.qualityStatusWarn')
-  if (status === 'challenge') return t('admin.proxies.qualityStatusChallenge')
-  return t('admin.proxies.qualityStatusFail')
-}
-
-const qualityTargetLabel = (target: string) => {
-  switch (target) {
-    case 'base_connectivity':
-      return t('admin.proxies.qualityTargetBase')
-    case 'openai':
-      return 'OpenAI'
-    case 'anthropic':
-      return 'Anthropic'
-    case 'gemini':
-      return 'Gemini'
-    case 'grok':
-      return 'Grok'
-    case 'kimi':
-      return 'Kimi'
-    case 'zhipu':
-      return 'Zhipu GLM'
-    case 'deepseek':
-      return 'DeepSeek'
-    case 'minimax':
-      return 'MiniMax'
-    default:
-      return target
-  }
-}
 
 const fetchAllProxiesForBatch = async (): Promise<Proxy[]> => {
   const pageSize = 200
@@ -2088,6 +2195,9 @@ onMounted(() => {
 onUnmounted(() => {
   clearTimeout(searchTimeout)
   abortController?.abort()
+  poolCleanupController?.abort()
   document.removeEventListener('click', closeCopyMenu)
 })
+
+const authStore = useAuthStore()
 </script>

@@ -88,6 +88,12 @@ func (_c *UserCreate) SetPasswordHash(v string) *UserCreate {
 	return _c
 }
 
+// SetObserverGroupIds sets the "observer_group_ids" field.
+func (_c *UserCreate) SetObserverGroupIds(v []int64) *UserCreate {
+	_c.mutation.SetObserverGroupIds(v)
+	return _c
+}
+
 // SetRole sets the "role" field.
 func (_c *UserCreate) SetRole(v string) *UserCreate {
 	_c.mutation.SetRole(v)
@@ -154,6 +160,20 @@ func (_c *UserCreate) SetStatus(v string) *UserCreate {
 func (_c *UserCreate) SetNillableStatus(v *string) *UserCreate {
 	if v != nil {
 		_c.SetStatus(*v)
+	}
+	return _c
+}
+
+// SetSubsiteID sets the "subsite_id" field.
+func (_c *UserCreate) SetSubsiteID(v int64) *UserCreate {
+	_c.mutation.SetSubsiteID(v)
+	return _c
+}
+
+// SetNillableSubsiteID sets the "subsite_id" field if the given value is not nil.
+func (_c *UserCreate) SetNillableSubsiteID(v *int64) *UserCreate {
+	if v != nil {
+		_c.SetSubsiteID(*v)
 	}
 	return _c
 }
@@ -614,6 +634,10 @@ func (_c *UserCreate) defaults() error {
 		v := user.DefaultUpdatedAt()
 		_c.mutation.SetUpdatedAt(v)
 	}
+	if _, ok := _c.mutation.ObserverGroupIds(); !ok {
+		v := user.DefaultObserverGroupIds
+		_c.mutation.SetObserverGroupIds(v)
+	}
 	if _, ok := _c.mutation.Role(); !ok {
 		v := user.DefaultRole
 		_c.mutation.SetRole(v)
@@ -700,6 +724,9 @@ func (_c *UserCreate) check() error {
 		if err := user.PasswordHashValidator(v); err != nil {
 			return &ValidationError{Name: "password_hash", err: fmt.Errorf(`ent: validator failed for field "User.password_hash": %w`, err)}
 		}
+	}
+	if _, ok := _c.mutation.ObserverGroupIds(); !ok {
+		return &ValidationError{Name: "observer_group_ids", err: errors.New(`ent: missing required field "User.observer_group_ids"`)}
 	}
 	if _, ok := _c.mutation.Role(); !ok {
 		return &ValidationError{Name: "role", err: errors.New(`ent: missing required field "User.role"`)}
@@ -813,6 +840,10 @@ func (_c *UserCreate) createSpec() (*User, *sqlgraph.CreateSpec) {
 		_spec.SetField(user.FieldPasswordHash, field.TypeString, value)
 		_node.PasswordHash = value
 	}
+	if value, ok := _c.mutation.ObserverGroupIds(); ok {
+		_spec.SetField(user.FieldObserverGroupIds, field.TypeJSON, value)
+		_node.ObserverGroupIds = value
+	}
 	if value, ok := _c.mutation.Role(); ok {
 		_spec.SetField(user.FieldRole, field.TypeString, value)
 		_node.Role = value
@@ -832,6 +863,10 @@ func (_c *UserCreate) createSpec() (*User, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.Status(); ok {
 		_spec.SetField(user.FieldStatus, field.TypeString, value)
 		_node.Status = value
+	}
+	if value, ok := _c.mutation.SubsiteID(); ok {
+		_spec.SetField(user.FieldSubsiteID, field.TypeInt64, value)
+		_node.SubsiteID = &value
 	}
 	if value, ok := _c.mutation.Username(); ok {
 		_spec.SetField(user.FieldUsername, field.TypeString, value)
@@ -1211,6 +1246,18 @@ func (u *UserUpsert) UpdatePasswordHash() *UserUpsert {
 	return u
 }
 
+// SetObserverGroupIds sets the "observer_group_ids" field.
+func (u *UserUpsert) SetObserverGroupIds(v []int64) *UserUpsert {
+	u.Set(user.FieldObserverGroupIds, v)
+	return u
+}
+
+// UpdateObserverGroupIds sets the "observer_group_ids" field to the value that was provided on create.
+func (u *UserUpsert) UpdateObserverGroupIds() *UserUpsert {
+	u.SetExcluded(user.FieldObserverGroupIds)
+	return u
+}
+
 // SetRole sets the "role" field.
 func (u *UserUpsert) SetRole(v string) *UserUpsert {
 	u.Set(user.FieldRole, v)
@@ -1286,6 +1333,30 @@ func (u *UserUpsert) SetStatus(v string) *UserUpsert {
 // UpdateStatus sets the "status" field to the value that was provided on create.
 func (u *UserUpsert) UpdateStatus() *UserUpsert {
 	u.SetExcluded(user.FieldStatus)
+	return u
+}
+
+// SetSubsiteID sets the "subsite_id" field.
+func (u *UserUpsert) SetSubsiteID(v int64) *UserUpsert {
+	u.Set(user.FieldSubsiteID, v)
+	return u
+}
+
+// UpdateSubsiteID sets the "subsite_id" field to the value that was provided on create.
+func (u *UserUpsert) UpdateSubsiteID() *UserUpsert {
+	u.SetExcluded(user.FieldSubsiteID)
+	return u
+}
+
+// AddSubsiteID adds v to the "subsite_id" field.
+func (u *UserUpsert) AddSubsiteID(v int64) *UserUpsert {
+	u.Add(user.FieldSubsiteID, v)
+	return u
+}
+
+// ClearSubsiteID clears the value of the "subsite_id" field.
+func (u *UserUpsert) ClearSubsiteID() *UserUpsert {
+	u.SetNull(user.FieldSubsiteID)
 	return u
 }
 
@@ -1625,6 +1696,20 @@ func (u *UserUpsertOne) UpdatePasswordHash() *UserUpsertOne {
 	})
 }
 
+// SetObserverGroupIds sets the "observer_group_ids" field.
+func (u *UserUpsertOne) SetObserverGroupIds(v []int64) *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.SetObserverGroupIds(v)
+	})
+}
+
+// UpdateObserverGroupIds sets the "observer_group_ids" field to the value that was provided on create.
+func (u *UserUpsertOne) UpdateObserverGroupIds() *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.UpdateObserverGroupIds()
+	})
+}
+
 // SetRole sets the "role" field.
 func (u *UserUpsertOne) SetRole(v string) *UserUpsertOne {
 	return u.Update(func(s *UserUpsert) {
@@ -1713,6 +1798,34 @@ func (u *UserUpsertOne) SetStatus(v string) *UserUpsertOne {
 func (u *UserUpsertOne) UpdateStatus() *UserUpsertOne {
 	return u.Update(func(s *UserUpsert) {
 		s.UpdateStatus()
+	})
+}
+
+// SetSubsiteID sets the "subsite_id" field.
+func (u *UserUpsertOne) SetSubsiteID(v int64) *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.SetSubsiteID(v)
+	})
+}
+
+// AddSubsiteID adds v to the "subsite_id" field.
+func (u *UserUpsertOne) AddSubsiteID(v int64) *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.AddSubsiteID(v)
+	})
+}
+
+// UpdateSubsiteID sets the "subsite_id" field to the value that was provided on create.
+func (u *UserUpsertOne) UpdateSubsiteID() *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.UpdateSubsiteID()
+	})
+}
+
+// ClearSubsiteID clears the value of the "subsite_id" field.
+func (u *UserUpsertOne) ClearSubsiteID() *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.ClearSubsiteID()
 	})
 }
 
@@ -2256,6 +2369,20 @@ func (u *UserUpsertBulk) UpdatePasswordHash() *UserUpsertBulk {
 	})
 }
 
+// SetObserverGroupIds sets the "observer_group_ids" field.
+func (u *UserUpsertBulk) SetObserverGroupIds(v []int64) *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.SetObserverGroupIds(v)
+	})
+}
+
+// UpdateObserverGroupIds sets the "observer_group_ids" field to the value that was provided on create.
+func (u *UserUpsertBulk) UpdateObserverGroupIds() *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.UpdateObserverGroupIds()
+	})
+}
+
 // SetRole sets the "role" field.
 func (u *UserUpsertBulk) SetRole(v string) *UserUpsertBulk {
 	return u.Update(func(s *UserUpsert) {
@@ -2344,6 +2471,34 @@ func (u *UserUpsertBulk) SetStatus(v string) *UserUpsertBulk {
 func (u *UserUpsertBulk) UpdateStatus() *UserUpsertBulk {
 	return u.Update(func(s *UserUpsert) {
 		s.UpdateStatus()
+	})
+}
+
+// SetSubsiteID sets the "subsite_id" field.
+func (u *UserUpsertBulk) SetSubsiteID(v int64) *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.SetSubsiteID(v)
+	})
+}
+
+// AddSubsiteID adds v to the "subsite_id" field.
+func (u *UserUpsertBulk) AddSubsiteID(v int64) *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.AddSubsiteID(v)
+	})
+}
+
+// UpdateSubsiteID sets the "subsite_id" field to the value that was provided on create.
+func (u *UserUpsertBulk) UpdateSubsiteID() *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.UpdateSubsiteID()
+	})
+}
+
+// ClearSubsiteID clears the value of the "subsite_id" field.
+func (u *UserUpsertBulk) ClearSubsiteID() *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.ClearSubsiteID()
 	})
 }
 

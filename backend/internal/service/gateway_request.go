@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"math"
 	"regexp"
 	"sort"
@@ -61,17 +60,13 @@ type jsonRange struct {
 }
 
 type RequestBodyRef struct {
-	data   []byte
-	parsed *gatewayRequestBodyState
+	data []byte
 }
 
-// NewRequestBodyRef borrows immutable data. Callers must replace the body rather
-// than modify its backing storage while any request or attempt still borrows it.
 func NewRequestBodyRef(data []byte) *RequestBodyRef {
 	return &RequestBodyRef{data: data}
 }
 
-// Bytes returns a read-only view; use Replace to invalidate parsed state.
 func (b *RequestBodyRef) Bytes() []byte {
 	if b == nil {
 		return nil
@@ -91,55 +86,6 @@ func (b *RequestBodyRef) Replace(data []byte) {
 		return
 	}
 	b.data = data
-	// Even replacing with the same slice invalidates the snapshot. Callers may
-	// have reused storage after releasing its previous immutable view.
-	b.parsed = nil
-}
-
-// gatewayRequestBodySeed keys body fingerprints for this process only.
-var gatewayRequestBodySeed = maphash.MakeSeed()
-
-// gatewayRequestBodyState is an immutable snapshot of a successful parse. It
-// owns scalar strings and stores only offsets for large fields, so sharing it
-// between attempts cannot retain an old request body or mutable request state.
-type gatewayRequestBodyState struct {
-	model, metadataUserID, outputEffort, speed string
-	stream, hasSystem, thinkingEnabled         bool
-	maxTokens                                  int
-	protocol                                   string
-	systemRange, messagesRange, inputRange     jsonRange
-	fingerprint                                uint64
-}
-
-func (p *ParsedRequest) saveBodyState() {
-	p.Body.parsed = &gatewayRequestBodyState{
-		model: p.Model, metadataUserID: p.MetadataUserID, outputEffort: p.OutputEffort, speed: p.Speed,
-		stream: p.Stream, hasSystem: p.HasSystem, thinkingEnabled: p.ThinkingEnabled, maxTokens: p.MaxTokens,
-		protocol: p.protocol, systemRange: p.systemRange, messagesRange: p.messagesRange, inputRange: p.inputRange,
-		fingerprint: maphash.Bytes(gatewayRequestBodySeed, p.Body.Bytes()),
-	}
-}
-
-func (p *ParsedRequest) restoreBodyState(state *gatewayRequestBodyState) {
-	p.Model, p.MetadataUserID, p.OutputEffort, p.Speed = state.model, state.metadataUserID, state.outputEffort, state.speed
-	p.Stream, p.HasSystem, p.ThinkingEnabled, p.MaxTokens = state.stream, state.hasSystem, state.thinkingEnabled, state.maxTokens
-	p.protocol = state.protocol
-	p.systemRange, p.messagesRange, p.inputRange = state.systemRange, state.messagesRange, state.inputRange
-}
-
-func (p *ParsedRequest) reusableBodyState(data []byte) *gatewayRequestBodyState {
-	if p.Body == nil || p.Body.parsed == nil || p.Body.parsed.protocol != p.protocol {
-		return nil
-	}
-	current := p.Body.Bytes()
-	// Identity alone would trust the immutable borrowing contract. The content
-	// fingerprint also catches in-place edits of shared storage, which then
-	// reparse as before; it costs one hash pass instead of a full parse.
-	if len(data) == 0 || len(data) != len(current) || &data[0] != &current[0] ||
-		maphash.Bytes(gatewayRequestBodySeed, data) != p.Body.parsed.fingerprint {
-		return nil
-	}
-	return p.Body.parsed
 }
 
 func missingJSONRange() jsonRange {
@@ -321,7 +267,6 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 	if parsed == nil || parsed.Body == nil {
 		return fmt.Errorf("empty request body")
 	}
-	parsed.Body.parsed = nil
 
 	bodyBytes := parsed.Body.Bytes()
 	if validate && !gjson.ValidBytes(bodyBytes) {
@@ -384,7 +329,6 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 	}
 
 	setGatewayRequestRangesFromFields(parsed, protocol, fields)
-	parsed.saveBodyState()
 	return nil
 }
 
@@ -566,21 +510,28 @@ func (p *ParsedRequest) SystemValue() (any, bool) {
 	return system, true
 }
 
+func sameByteSlice(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return &a[0] == &b[0]
+}
+
 // CloneForBody 为单次账号尝试创建独立 body 视图，避免 failover 复用已改写的 ParsedRequest。
 func (p *ParsedRequest) CloneForBody(body []byte) (*ParsedRequest, error) {
 	if p == nil {
 		return nil, fmt.Errorf("parse request: empty request")
 	}
 	clone := *p
-	clone.Body = NewRequestBodyRef(body)
 	clone.OnUpstreamAccepted = nil
-	if state := p.reusableBodyState(body); state != nil {
-		clone.Body.parsed = state
-		// Restore derived fields just as reparsing would; callers can have
-		// temporarily overridden exported fields such as Model for routing.
-		clone.restoreBodyState(state)
+	if p.Body != nil && sameByteSlice(p.Body.Bytes(), body) {
+		clone.Body = NewRequestBodyRef(body)
 		return &clone, nil
 	}
+	clone.Body = NewRequestBodyRef(body)
 	if err := refreshGatewayRequestRanges(&clone, clone.protocol); err != nil {
 		return nil, err
 	}
@@ -592,8 +543,7 @@ func (p *ParsedRequest) ReplaceBody(data []byte) error {
 	if p == nil {
 		return fmt.Errorf("parse request: empty request")
 	}
-	if state := p.reusableBodyState(data); state != nil {
-		p.restoreBodyState(state)
+	if p.Body != nil && sameByteSlice(p.Body.Bytes(), data) {
 		return nil
 	}
 	if p.Body == nil {
@@ -767,7 +717,7 @@ func validateClaude55Request(body []byte, model string) error {
 		if isSonnet55 {
 			return fmt.Errorf("claude-sonnet-5-5 requires adaptive thinking or thinking.type=between_tools; omit thinking or use one of those modes")
 		}
-		return fmt.Errorf("%s requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort", model)
+		return fmt.Errorf("%s requires adaptive thinking; received thinking.type=%s; omit thinking or use thinking.type=adaptive and output_config.effort", model, thinkingType)
 	case "between_tools":
 		if !isSonnet55 {
 			if isHaiku55 {
@@ -924,7 +874,13 @@ func FilterThinkingBlocksForRetry(body []byte, mappedModel string) []byte {
 	}
 
 	var messages []any
-	if err := json.Unmarshal(sliceRawFromBody(body, msgsRes), &messages); err != nil {
+	messagesJSON := sliceRawFromBody(body, msgsRes)
+	if !json.Valid(messagesJSON) {
+		return body
+	}
+	decoder := json.NewDecoder(bytes.NewReader(messagesJSON))
+	decoder.UseNumber() // Preserve tool arguments when rewriting the message history.
+	if err := decoder.Decode(&messages); err != nil {
 		return body
 	}
 
@@ -1417,7 +1373,12 @@ func FilterSignatureSensitiveBlocksForRetry(body []byte, mappedModel string) []b
 	}
 
 	var req map[string]any
-	if err := json.Unmarshal(body, &req); err != nil {
+	if !json.Valid(body) {
+		return body
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber() // json.Marshal also preserves these numbers in downgraded tool text.
+	if err := decoder.Decode(&req); err != nil {
 		return body
 	}
 

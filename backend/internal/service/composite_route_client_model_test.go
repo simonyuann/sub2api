@@ -87,6 +87,7 @@ func TestCompositeRouteRestoresPublicModelOnAnthropicForward(t *testing.T) {
 						"",
 						"",
 					}, "\n")
+					upstreamBody = withAnthropicFixtureContent(upstreamBody)
 					contentType = "text/event-stream"
 				}
 				upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
@@ -106,6 +107,11 @@ func TestCompositeRouteRestoresPublicModelOnAnthropicForward(t *testing.T) {
 				require.NoError(t, err)
 
 				require.Equal(t, "claude-opus-5-5", gjson.GetBytes(upstream.lastBody, "model").String())
+				if accountName == "apikey-passthrough" {
+					require.Equal(t, body, upstream.lastBody, "direct service receives the already routed body without further mutation")
+					require.Equal(t, upstreamBody, rec.Body.String(), "payload mode never restores a response model alias")
+					return
+				}
 				if stream {
 					require.Equal(t, "public-model", anthropicMessageStartModel(t, rec.Body.String()))
 				} else {
@@ -177,6 +183,7 @@ func TestCompositeRouteRestoresPublicModelOnChatCompletionsBridge(t *testing.T) 
 					"data: [DONE]",
 					"",
 				}, "\n")
+				upstreamBody = withAnthropicFixtureContent(upstreamBody)
 				contentType = "text/event-stream"
 			}
 			upstream := &httpUpstreamRecorder{resp: &http.Response{
@@ -227,7 +234,7 @@ func forwardCompositeAnthropicStream(t *testing.T, newAccount func() *Account, u
 	upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-		Body:       io.NopCloser(strings.NewReader(upstreamSSE)),
+		Body:       io.NopCloser(strings.NewReader(withAnthropicFixtureContent(upstreamSSE))),
 	}}
 	svc := newForwardPartialUsageServiceForTest(upstream)
 
@@ -278,7 +285,11 @@ func TestCompositeRouteStreamRewritesOnlyMessageStartModel(t *testing.T) {
 				"",
 			}, "\n"))
 
-			require.Equal(t, "public-model", gjson.Get(anthropicStreamEventData(t, sse, "message_start"), "message.model").String())
+			wantModel := "public-model"
+			if accountName == "apikey-passthrough" {
+				wantModel = "claude-opus-5-5-20260901"
+			}
+			require.Equal(t, wantModel, gjson.Get(anthropicStreamEventData(t, sse, "message_start"), "message.model").String())
 			require.Equal(t, "other-model", gjson.Get(anthropicStreamEventData(t, sse, "ping"), "message.model").String())
 		})
 	}
@@ -287,7 +298,7 @@ func TestCompositeRouteStreamRewritesOnlyMessageStartModel(t *testing.T) {
 func TestCompositeRoutePassthroughStreamKeepsMessageStartWithoutModel(t *testing.T) {
 	sse := forwardCompositeAnthropicStream(t, newAnthropicAPIKeyAccountForTest, strings.Join([]string{
 		`event: message_start`,
-		`data:{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"usage":{"input_tokens":1}}}`,
+		`data:{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}`,
 		"",
 		`event: message_stop`,
 		`data: {"type":"message_stop"}`,

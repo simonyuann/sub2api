@@ -84,7 +84,7 @@ func TestBatchImagePublicService_Submit(t *testing.T) {
 		require.Equal(t, "files/gemini_api/output", batchImageDerefString(job.ProviderOutputRef))
 		require.NotNil(t, job.AccountID)
 		require.Equal(t, int64(101), *job.AccountID)
-		require.Equal(t, 1, job.PricingSnapshotVersion)
+		require.Equal(t, 2, job.PricingSnapshotVersion)
 		require.InDelta(t, 0.25, job.BaseUnitPrice, 1e-12)
 		require.InDelta(t, 1.0, job.GroupRateMultiplier, 1e-12)
 		require.InDelta(t, 1.0, job.AccountRateMultiplier, 1e-12)
@@ -846,6 +846,17 @@ func requireBatchImagePublicJSONHasNoInternals(t *testing.T, body string) {
 	} {
 		require.NotContains(t, body, forbidden)
 	}
+}
+
+func TestAPIKeyAccountBatchImageCandidates(t *testing.T) {
+	repo := &publicBatchImageAccountRepo{accounts: []Account{{ID: 10, Platform: PlatformOpenAI}, {ID: 20, Platform: PlatformOpenAI}}}
+	svc := &BatchImagePublicService{AccountRepo: repo}
+	group := int64(1)
+	ctx := WithAPIKeyGroupConstraint(context.Background(), &APIKey{AllowedAccountIDs: []int64{20}})
+	accounts, err := svc.listCandidateAccounts(ctx, &group, PlatformOpenAI)
+	require.NoError(t, err)
+	require.Len(t, accounts, 1)
+	require.Equal(t, int64(20), accounts[0].ID)
 }
 
 type publicBatchImageAccountRepo struct {

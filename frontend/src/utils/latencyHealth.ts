@@ -1,10 +1,9 @@
-import type { UsageLog } from '@/types'
-
 /**
  * 请求延迟健康度分档（用于用量明细"延迟"列的纵向健康扫视）。
  *
  * 首 Token（TTFT）：10s 内正常，10-30s 偏慢，30-60s 缓慢，60s 及以上严重。
  * 总耗时：流式请求整体时长天然更长，阈值放宽为 1min / 3min / 5min。
+ * 输出速度（TPS）：越高越好，只分三档——20 t/s 及以上正常，10-20 偏慢，10 以下严重。
  */
 export type LatencySeverity = 'good' | 'warn' | 'slow' | 'critical'
 
@@ -39,6 +38,25 @@ export const firstTokenSeverity = (ms: number): LatencySeverity =>
 export const durationSeverity = (ms: number): LatencySeverity =>
   classify(ms, DURATION_THRESHOLDS_MS)
 
+export const TPS_THRESHOLDS = {
+  warn: 20,
+  critical: 10,
+} as const
+
+export const tpsSeverity = (tps: number): LatencySeverity => {
+  if (tps < TPS_THRESHOLDS.critical) return 'critical'
+  if (tps < TPS_THRESHOLDS.warn) return 'warn'
+  return 'good'
+}
+
+/** Cache percentages use the same four visual levels; unknown evidence is handled by the caller. */
+export const cacheRateSeverity = (percent: number): LatencySeverity => {
+  if (percent >= 80) return 'good'
+  if (percent >= 50) return 'warn'
+  if (percent >= 20) return 'slow'
+  return 'critical'
+}
+
 export const LATENCY_TEXT_CLASSES: Record<LatencySeverity, string> = {
   good: 'text-emerald-600 dark:text-emerald-400',
   warn: 'text-amber-600 dark:text-amber-400',
@@ -46,15 +64,10 @@ export const LATENCY_TEXT_CLASSES: Record<LatencySeverity, string> = {
   critical: 'text-red-600 dark:text-red-400',
 }
 
-/** 无首字数据时的纯色色条（仅按总耗时档着色）。 */
-export const LATENCY_BAR_CLASSES: Record<LatencySeverity, string> = {
-  good: 'bg-emerald-500',
-  warn: 'bg-amber-400',
-  slow: 'bg-orange-500',
-  critical: 'bg-red-500',
-}
-
-/** 渐变色条上端（首字档）；与 LATENCY_BAR_TO_CLASSES 组合成上下渐变，避免两段硬切割裂感。 */
+/**
+ * 渐变色条上端（首字档）；与 VIA/TO 组合成上中下三段渐变，避免硬切割裂感。
+ * 某段缺数据（无首字 / 无 TPS）时由调用方沿用总耗时档，全部同档即为纯色。
+ */
 export const LATENCY_BAR_FROM_CLASSES: Record<LatencySeverity, string> = {
   good: 'from-emerald-500',
   warn: 'from-amber-400',
@@ -62,24 +75,18 @@ export const LATENCY_BAR_FROM_CLASSES: Record<LatencySeverity, string> = {
   critical: 'from-red-500',
 }
 
-/** 渐变色条下端（总耗时档）。 */
+/** 渐变色条中段（总耗时档）。 */
+export const LATENCY_BAR_VIA_CLASSES: Record<LatencySeverity, string> = {
+  good: 'via-emerald-500',
+  warn: 'via-amber-400',
+  slow: 'via-orange-500',
+  critical: 'via-red-500',
+}
+
+/** 渐变色条下端（TPS 档）。 */
 export const LATENCY_BAR_TO_CLASSES: Record<LatencySeverity, string> = {
   good: 'to-emerald-500',
   warn: 'to-amber-400',
   slow: 'to-orange-500',
   critical: 'to-red-500',
-}
-
-// 与运维 Token 请求统计一致：使用完整耗时，输出可能包含推理 Token。
-export const formatUsageOutputRate = (row: Pick<UsageLog,
-  'output_tokens' | 'duration_ms' | 'image_count' | 'image_output_tokens' | 'billing_mode' | 'request_type'
->): string => {
-  const { output_tokens: outputTokens, duration_ms: durationMs } = row
-  if (row.image_count > 0 || row.image_output_tokens > 0 || row.billing_mode === 'image'
-    || (row.request_type && !['sync', 'stream', 'ws_v2', 'cyber'].includes(row.request_type))
-    || !Number.isFinite(outputTokens) || outputTokens <= 0
-    || durationMs == null || !Number.isFinite(durationMs) || durationMs <= 0) {
-    return '—'
-  }
-  return `${(outputTokens * 1000 / durationMs).toFixed(1)} tok/s`
 }

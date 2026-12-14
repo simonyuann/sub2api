@@ -30,7 +30,8 @@ const (
 // 静态数据：各接入模式的默认端点、内置分流规则与端点路径约定。
 // 额度解析、会话头等行为差异不在这里，仍由各自的代码路径处理。
 type ProviderProfile struct {
-	Platform string
+	DefaultAPIProtocol string
+	Platform           string
 	// DefaultMode 在 credentials.account_mode 缺失或不在 Modes 中时使用。
 	DefaultMode string
 	Modes       map[string]ProviderEndpoints
@@ -45,9 +46,6 @@ type ProviderProfile struct {
 	// ModelCatalog 表示上游 {Chat Completions 基址}/models 为每个模型给出
 	// supported_endpoints；按模型分流时据此判断模型支持哪些协议（见 model_protocol_catalog.go）。
 	ModelCatalog bool
-	// DefaultAPIProtocol 是账号未显式配置 api_protocol 时的上游协议；空值时按模型分流
-	// 的供应商为 adaptive，其余为 chat_completions。
-	DefaultAPIProtocol string
 }
 
 // providerDefaultTestModel 返回账号连接测试未指定模型时的默认模型；非多协议供应商或
@@ -91,6 +89,51 @@ func (p *ProviderProfile) SupportsProtocol(mode, protocol string) bool {
 // 上游协议分流方式、Responses 路径约定与 IsMultiProtocolAPIKeyProvider 归属。
 // 默认端点需与前端 credentialsBuilder.ts 的预设保持一致。
 var providerProfiles = map[string]*ProviderProfile{
+	PlatformOllamaCloud: {
+		Platform:    PlatformOllamaCloud,
+		DefaultMode: AccountModeOllamaLegacy,
+		Routing:     ProviderRoutingByInbound,
+		// 三种协议都有原生端点，未显式配置时按入站协议直通。
+		DefaultAPIProtocol: APIProtocolAdaptive,
+		// legacy（5h / 7d 滚动窗口）与 credits（月度美元信用池）共用同一 API Key 与端点，
+		// 区别只在额度语义（见 GetOllamaCloudAccountMode）。
+		Modes: map[string]ProviderEndpoints{
+			AccountModeOllamaLegacy:  ollamaCloudEndpoints,
+			AccountModeOllamaCredits: ollamaCloudEndpoints,
+		},
+	},
+	PlatformMiMo: {
+		Platform: PlatformMiMo, DefaultMode: AccountModePayG,
+		// Chat Completions only; other inbound formats use the existing adapter.
+		Modes: map[string]ProviderEndpoints{
+			AccountModePayG: {BaseURLs: map[string]string{APIProtocolChatCompletions: "https://api.xiaomimimo.com/v1"}},
+		},
+	},
+	PlatformDoubao: {
+		Platform: PlatformDoubao, DefaultMode: AccountModePayG,
+		// Chat Completions only; other inbound formats use the existing adapter.
+		Modes: map[string]ProviderEndpoints{
+			AccountModePayG: {BaseURLs: map[string]string{APIProtocolChatCompletions: "https://ark.cn-beijing.volces.com/api/v3"}},
+		},
+	},
+	PlatformHunyuan: {
+		Platform: PlatformHunyuan, DefaultMode: AccountModePayG,
+		// Chat Completions only; other inbound formats use the existing adapter.
+		Modes: map[string]ProviderEndpoints{
+			AccountModePayG: {BaseURLs: map[string]string{APIProtocolChatCompletions: "https://api.hunyuan.cloud.tencent.com/v1"}},
+		},
+	},
+
+	PlatformQwen: {
+		Platform:         PlatformQwen,
+		DefaultMode:      AccountModePayG,
+		DefaultTestModel: DefaultQwenTestModel,
+		// Native Chat Completions; other inbound formats use the existing adapter.
+		// Custom workspace/regional endpoints and compatible relays override this base.
+		Modes: map[string]ProviderEndpoints{
+			AccountModePayG: {BaseURLs: map[string]string{APIProtocolChatCompletions: DefaultQwenBaseURL}},
+		},
+	},
 	PlatformKimi: {
 		Platform:    PlatformKimi,
 		DefaultMode: AccountModePayG,
@@ -212,17 +255,14 @@ var providerProfiles = map[string]*ProviderProfile{
 			},
 		},
 	},
-	PlatformOllamaCloud: {
-		Platform:    PlatformOllamaCloud,
-		DefaultMode: AccountModeOllamaLegacy,
-		Routing:     ProviderRoutingByInbound,
-		// 三种协议都有原生端点，未显式配置时按入站协议直通。
-		DefaultAPIProtocol: APIProtocolAdaptive,
-		// legacy（5h / 7d 滚动窗口）与 credits（月度美元信用池）共用同一 API Key 与端点，
-		// 区别只在额度语义（见 GetOllamaCloudAccountMode）。
+	PlatformMistral: {
+		Platform:         PlatformMistral,
+		DefaultMode:      AccountModePayG,
+		DefaultTestModel: DefaultMistralTestModel,
 		Modes: map[string]ProviderEndpoints{
-			AccountModeOllamaLegacy:  ollamaCloudEndpoints,
-			AccountModeOllamaCredits: ollamaCloudEndpoints,
+			AccountModePayG: {
+				BaseURLs: map[string]string{APIProtocolChatCompletions: DefaultMistralBaseURL},
+			},
 		},
 	},
 	PlatformCline: {
@@ -236,15 +276,6 @@ var providerProfiles = map[string]*ProviderProfile{
 				BaseURLs: map[string]string{APIProtocolChatCompletions: DefaultClineBaseURL},
 			},
 		},
-	},
-}
-
-// ollamaCloudEndpoints 是 Ollama Cloud 各额度模式共用的官方端点（Responses 为 non-stateful）。
-var ollamaCloudEndpoints = ProviderEndpoints{
-	BaseURLs: map[string]string{
-		APIProtocolChatCompletions: DefaultOllamaCloudBaseURL,
-		APIProtocolResponses:       DefaultOllamaCloudBaseURL,
-		APIProtocolAnthropic:       DefaultOllamaCloudAnthropicBaseURL,
 	},
 }
 
@@ -272,6 +303,12 @@ func (a *Account) defaultProviderBaseURL(protocol string) string {
 
 // providerSupportsProtocol 报告账号所在供应商在其 account_mode 下是否提供该协议的原生端点。
 func (a *Account) providerSupportsProtocol(protocol string) bool {
+	if a.UsesGeminiUpstreamBridge() {
+		return a.GeminiUpstreamProtocol() == APIProtocolAdaptive && a.geminiProtocolBaseURL(protocol) != "" || protocol == a.GeminiUpstreamProtocol()
+	}
+	if protocol == APIProtocolResponses && a.QwenSessionCacheEnabled() {
+		return true
+	}
 	profile := a.providerProfile()
 	return profile != nil && profile.SupportsProtocol(a.GetCredential("account_mode"), protocol)
 }
@@ -287,6 +324,17 @@ func (a *Account) routesByModel() bool {
 // 原生端点"的转发、Responses 能力标记与本地 token 估算逻辑；按模型分流的聚合
 // 平台由 protocol_rules 决定协议，走 routesByModel 分支。
 func (a *Account) RoutesProtocolByInbound() bool {
+	if a.UsesGeminiUpstreamBridge() {
+		return true
+	}
 	profile := a.providerProfile()
 	return profile != nil && profile.Routing != ProviderRoutingByModel
+}
+
+var ollamaCloudEndpoints = ProviderEndpoints{
+	BaseURLs: map[string]string{
+		APIProtocolChatCompletions: DefaultOllamaCloudBaseURL,
+		APIProtocolResponses:       DefaultOllamaCloudBaseURL,
+		APIProtocolAnthropic:       DefaultOllamaCloudAnthropicBaseURL,
+	},
 }

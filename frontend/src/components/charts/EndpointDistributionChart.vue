@@ -117,7 +117,7 @@
                   ¥{{ formatCostFixed(item.cost) }}
                 </td>
               </tr>
-              <tr v-if="expandedKey === item.endpoint">
+              <tr v-if="enableBreakdown && expandedKey === item.endpoint">
                 <td :colspan="showAccountCost ? 6 : 5" class="p-0">
                   <UserBreakdownSubTable
                     :items="breakdownItems"
@@ -139,7 +139,8 @@
 
 <script setup lang="ts">
 import { formatCostFixed } from '@/utils/format'
-import { computed, ref } from 'vue'
+import { useThemeChartColors } from '@/composables/useThemeChartColors'
+import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Chart as ChartJS, ArcElement, Tooltip, Legend } from 'chart.js'
 import { Doughnut } from 'vue-chartjs'
@@ -194,12 +195,24 @@ const emit = defineEmits<{
 const expandedKey = ref<string | null>(null)
 const breakdownItems = ref<UserBreakdownItem[]>([])
 const breakdownLoading = ref(false)
+let breakdownRequest = 0
+const clearBreakdown = () => {
+  breakdownRequest++
+  expandedKey.value = null
+  breakdownItems.value = []
+  breakdownLoading.value = false
+}
+watch(() => [props.enableBreakdown, props.startDate, props.endDate, props.filters, props.source], clearBreakdown, { deep: true, flush: 'sync' })
+onBeforeUnmount(clearBreakdown)
+
 
 const toggleBreakdown = async (endpoint: string) => {
   if (expandedKey.value === endpoint) {
-    expandedKey.value = null
+    clearBreakdown()
     return
   }
+  if (!props.enableBreakdown) return
+  const request = ++breakdownRequest
   expandedKey.value = endpoint
   breakdownLoading.value = true
   breakdownItems.value = []
@@ -211,28 +224,15 @@ const toggleBreakdown = async (endpoint: string) => {
       endpoint,
       endpoint_type: props.source,
     })
-    breakdownItems.value = res.users || []
+    if (request === breakdownRequest) breakdownItems.value = res.users || []
   } catch {
-    breakdownItems.value = []
+    if (request === breakdownRequest) breakdownItems.value = []
   } finally {
-    breakdownLoading.value = false
+    if (request === breakdownRequest) breakdownLoading.value = false
   }
 }
 
-const chartColors = [
-  '#3b82f6',
-  '#10b981',
-  '#f59e0b',
-  '#ef4444',
-  '#8b5cf6',
-  '#ec4899',
-  '#14b8a6',
-  '#f97316',
-  '#6366f1',
-  '#84cc16',
-  '#06b6d4',
-  '#a855f7'
-]
+const themeColors = useThemeChartColors()
 
 const displayEndpointStats = computed(() => {
   const sourceStats = props.source === 'upstream'
@@ -256,7 +256,7 @@ const chartData = computed(() => {
         data: displayEndpointStats.value.map((item) =>
           props.metric === 'actual_cost' ? item.actual_cost : item.total_tokens
         ),
-        backgroundColor: chartColors.slice(0, displayEndpointStats.value.length),
+        backgroundColor: themeColors.value.series.slice(0, displayEndpointStats.value.length),
         borderWidth: 0
       }
     ]

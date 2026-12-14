@@ -50,6 +50,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	if err := checkAnthropicMessagesCredential(account); err != nil {
 		return nil, nil, err
 	}
+	setAnthropicToolMarkupScope(c, nil, "", nil)
 	if err := s.enforceOllamaCloudRequestPricingPreflight(ctx, c, account, body, modelID); err != nil {
 		return nil, nil, err
 	}
@@ -64,11 +65,10 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// 拼 {base}/v1/messages，不带 ?beta=true（第三方端点不接受该参数，与 OpenAI 族
 	// nativeAnthropicTargetURL 对齐）；classic anthropic 账号保持
 	// GetBaseURL()+"/v1/messages?beta=true" 现状。认证 / max_tokens clamp 与本次
-	// 实际选用的 base 同源（getAnthropicGatewayBaseURL）。
+	// 实际选用的 base 同源（anthropicUpstreamBaseForAuth）。
 	targetURL := claudeAPIURL
-	baseURL := ""
+	anthropicBase := anthropicUpstreamBaseForAuth(account)
 	if account.Type == AccountTypeAPIKey {
-		baseURL = getAnthropicGatewayBaseURL(account)
 		protocolTargetURL, err := s.anthropicUpstreamTargetURL(account, "/v1/messages")
 		if err != nil {
 			return nil, nil, err
@@ -147,11 +147,31 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	//      被 Anthropic 判 third-party）
 	//   4) NewRequest（body 至此最终敲定）
 	//   5) 透传白名单 / fingerprint / mimic header / 写入 finalBeta
+	stripClaudeCodeIdentity := account != nil && account.IsAnthropicStripClaudeCodeIdentityEnabled()
+	if stripClaudeCodeIdentity {
+		body = stripAnthropicClaudeCodeIdentityFromBody(body)
+	}
+
+	// Anthropic API Key「模拟 Claude Code」：只补缺的特征，记录身份句供可选估算扣减使用。
+	mimicAPIKeyClaudeCode := account != nil && account.IsAnthropicMimicClaudeCodeEnabled()
+	var mimicInjection claudeCodeMimicInjection
+	if mimicAPIKeyClaudeCode {
+		body, mimicInjection = mimicAnthropicClaudeCodeBody(body, account, claudeCodeMimicAPIKeyID(c), mimicUserAgent, modelID)
+	}
+	if account != nil {
+		mimicInjection.AccountID = account.ID
+	}
+	setClaudeCodeMimicInjection(c, mimicInjection)
+
 	policyFilterSet := s.getBetaPolicyFilterSet(ctx, c, account, modelID)
 	effectiveDropSet := mergeDropSets(policyFilterSet)
 	finalBetaHeader, finalBetaShouldSet := s.computeFinalAnthropicBeta(
 		tokenType, mimicClaudeCode, modelID, clientHeaders, body, effectiveDropSet,
 	)
+	if stripClaudeCodeIdentity && finalBetaShouldSet {
+		finalBetaHeader = stripAnthropicClaudeCodeIdentityFromBetaHeader(finalBetaHeader)
+		finalBetaShouldSet = finalBetaHeader != ""
+	}
 
 	// 账号覆写了 anthropic-beta 时，覆写值即最终上游值（由下方 ApplyHeaderOverrides 写入）：
 	// body 能力净化必须以覆写值为准，否则 header/body 不对称会被上游 400。
@@ -166,10 +186,11 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 
 	// Ollama Cloud DeepSeek 出站 max_tokens clamp：判定与上方 targetURL 的
-	// base 取值同源，仅实际上游为 ollama.com 且映射后出站模型
-	// 为 DeepSeek 系时压到 cap，详见 helper 注释。
-	body = clampOllamaCloudAnthropicMessagesMaxTokens(account, baseURL, body)
+	// base 取值同源（GetAnthropicProtocolBaseURL / GetBaseURL 协议化解析），仅
+	// 实际上游为 ollama.com 且映射后出站模型为 DeepSeek 系时压到 cap，详见 helper 注释。
+	body = clampOllamaCloudAnthropicMessagesMaxTokens(account, anthropicBase, body)
 
+	setAnthropicToolMarkupScope(c, account, modelID, body)
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, nil, err
@@ -180,8 +201,8 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		setHeaderRaw(req.Header, "authorization", "Bearer "+token)
 	} else {
 		// Ollama Cloud Anthropic 兼容端点按实际 base_url 强制 Bearer（同上方
-		// targetURL 的 base 取值），其余保持 extra/default 行为。
-		setAnthropicAPIKeyAuthHeader(req.Header, account, token, baseURL)
+		// targetURL 的协议化 base 取值），其余保持 extra/default 行为。
+		setAnthropicAPIKeyAuthHeader(req.Header, account, token, anthropicBase)
 	}
 
 	// 白名单透传 headers
@@ -240,9 +261,16 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		}
 	}
 
+	if stripClaudeCodeIdentity {
+		stripAnthropicClaudeCodeIdentityFromHeaders(req.Header)
+	}
+	if mimicAPIKeyClaudeCode {
+		applyAnthropicClaudeCodeMimicHeaders(req.Header, mimicUserAgent)
+	}
+
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）。
 	// 放在所有 header 逻辑之后，确保配置值对同名头拥有最终决定权。
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	account.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
 	filterSonnet55ToolsetBetaHeader(req.Header, body, modelID)
 
 	// === DEBUG: 打印上游转发请求（headers + body 摘要），与 CLIENT_ORIGINAL 对比 ===
@@ -264,6 +292,15 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		logClaudeMimicDebug(req, body, account, tokenType, mimicClaudeCode)
 	}
 
+	if err := checkAPIKeyLongContextBeforeForward(ctx, c, s.billingService, body, modelID); err != nil {
+		return nil, nil, err
+	}
+	if err := s.verifyAnthropicDeepseekFiles(ctx, c, account, req.URL, body); err != nil {
+		return nil, nil, err
+	}
+	if isDeepseekOfficialHost(req.URL.String()) {
+		req = req.WithContext(WithHTTPUpstreamRedirectsDisabled(req.Context()))
+	}
 	// 发送前记录本次实际出站端点与最终映射模型：Do 之后即使 404/500 等失败
 	// 没有 ForwardResult，错误日志也能报告真实上游路径（含错误拼接，如
 	// /v1/v1/messages），而不是按入站路径推导的值。仅记录 URL path，不含
@@ -405,6 +442,9 @@ func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
 		"stream":     strconv.FormatBool(reqStream),
 	})
 
+	if err := checkAPIKeyLongContextBeforeForward(ctx, c, s.billingService, vertexBody, modelID); err != nil {
+		return nil, err
+	}
 	// 与直连路径一致：发送前记录实际出站端点与最终模型，失败也保留。
 	SetOpsUpstreamRequestTarget(c, req, modelID)
 
@@ -1012,6 +1052,9 @@ func applyClaudeCodeMimicHeaders(req *http.Request, isStream bool, mimicUserAgen
 }
 
 func truncateForLog(b []byte, maxBytes int) string {
+	if redacted := redactOpenAIEncryptedDiagnostic(string(b)); redacted != string(b) {
+		return redacted
+	}
 	if maxBytes <= 0 {
 		maxBytes = 2048
 	}
@@ -1057,14 +1100,25 @@ func (s *GatewayService) validateUpstreamBaseURL(raw string) (string, error) {
 	return normalized, nil
 }
 
+// anthropicUpstreamBaseForAuth 返回账号本次实际选用的 Anthropic 上游 base（与出站
+// URL 组装、认证强制 Bearer 判定、max_tokens clamp 判定同源）：CN/多协议账号
+// （api_protocol=anthropic/adaptive）取 GetAnthropicProtocolBaseURL（含
+// api_base_urls.anthropic 与供应商×模式默认端点），classic anthropic / 官方默认
+// 账号取 GetBaseURL（OAuth 等无 base 语义时为空串）。认证与 clamp 必须使用本
+// 返回值而非各自再取 base，保证与真实出站 URL 判定一致。
+func anthropicUpstreamBaseForAuth(account *Account) string {
+	if base := strings.TrimSpace(account.GetAnthropicProtocolBaseURL()); base != "" {
+		return base
+	}
+	return account.GetBaseURL()
+}
+
 // anthropicUpstreamTargetURL 组装 Anthropic 上游端点（path 以 "/" 开头，如
 // "/v1/messages"、"/v1/messages/count_tokens"）。CN/多协议账号（
 // GetAnthropicProtocolBaseURL 非空）经 anthropicProtocolEndpointURL 拼接（与 OpenAI 族
 // nativeAnthropicTargetURL 同一规则，ollama / 按模型分流平台版本感知）、不附加
 // ?beta=true（第三方端点不接受该参数）；
-// classic anthropic 账号的 messages 端点经 buildAnthropicMessagesURL 拼接：Cloudflare
-// 账号 REST 端点（api.cloudflare.com/client/v4/accounts/<id>/ai）拒绝 ?beta=true 时
-// 自动省略，其余 classic 端点保持 {base}{path}?beta=true 现状。返回空串表示无自定义
+// classic anthropic 账号保持 {base}{path}?beta=true 现状。返回空串表示无自定义
 // base（走官方默认 claudeAPIURL / claudeAPICountTokensURL），由调用方保持默认。
 func (s *GatewayService) anthropicUpstreamTargetURL(account *Account, path string) (string, error) {
 	protocolBase := strings.TrimSpace(account.GetAnthropicProtocolBaseURL())

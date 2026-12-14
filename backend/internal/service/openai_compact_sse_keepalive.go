@@ -55,6 +55,8 @@ type openAICompactSSEKeepalive struct {
 	writer  gin.ResponseWriter
 	started bool
 	stopped bool
+	// Pause heartbeats while test streams mutate response headers.
+	paused bool
 	// accounting 是本请求所有心跳器已写出的注释字节累计（跨重试/嵌套实例
 	// 共享）。心跳不构成语义响应，handler 的"Forward 期间是否已写响应"判定
 	// （failover 放弃换号的依据）必须扣除这部分字节，见
@@ -135,6 +137,9 @@ func (k *openAICompactSSEKeepalive) beat() bool {
 	if k.stopped {
 		return false
 	}
+	if k.paused {
+		return true
+	}
 	if !k.started {
 		header := k.writer.Header()
 		header.Set("Content-Type", "text/event-stream")
@@ -150,7 +155,10 @@ func (k *openAICompactSSEKeepalive) beat() bool {
 		k.stopped = true
 		return false
 	}
-	k.writer.Flush()
+	if err := FlushGatewayResponse(k.writer); err != nil {
+		k.markStoppedLocked()
+		return false
+	}
 	return true
 }
 
@@ -209,6 +217,11 @@ func OpenAICompactKeepaliveAdjustedWrittenSize(c *gin.Context) int {
 	}
 	size := c.Writer.Size()
 	compactKeepaliveBytes := 0
+	if value, ok := c.Get(openAICompactSSEKeepaliveAccountingKey); ok {
+		if accounting, valid := value.(*openAICompactSSEKeepaliveAccounting); valid {
+			compactKeepaliveBytes = accounting.load()
+		}
+	}
 	if value, ok := c.Get(openAICompactSSEKeepaliveKey); ok {
 		if k, valid := value.(*openAICompactSSEKeepalive); valid && k != nil {
 			k.mu.Lock()

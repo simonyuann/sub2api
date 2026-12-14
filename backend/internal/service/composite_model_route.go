@@ -38,18 +38,18 @@ const (
 // （去重升序）表示多平台候选池，此时 Matched=true 且 TargetPlatform/Ambiguous
 // 均为空值语义。旧调用方（mock/stub）只设置单平台字段时行为保持兼容。
 type CompositeModelOwnership struct {
-	TargetPlatform     string
-	Matched            bool
-	Ambiguous          bool
-	CandidatePlatforms []string
-	// RequiredClaimStrength 是构成归属时采用的声明层级：存在强声明平台时为
-	// CompositeClaimExplicit，否则为 CompositeClaimWildcard。
-	RequiredClaimStrength CompositeClaimStrength
+	TargetPlatform string
+	Matched        bool
+	Ambiguous      bool
 	// OpenAIGatewayOAuthClaimed 表示声明方中含 OpenAI 网关族平台的 OAuth /
 	// setup-token 凭据。歧义请求无法解析平台，会落到默认的 Anthropic 网关
 	// handler：Anthropic / Gemini / Antigravity 的 OAuth 在那里有原生或兼容
 	// 转发，API Key 上游可能兼容多种格式，唯独这类凭据只能走 OpenAI 网关。
 	OpenAIGatewayOAuthClaimed bool
+	CandidatePlatforms        []string
+	// RequiredClaimStrength 是构成归属时采用的声明层级：存在强声明平台时为
+	// CompositeClaimExplicit，否则为 CompositeClaimWildcard。
+	RequiredClaimStrength CompositeClaimStrength
 }
 
 type CompositeModelOwnershipResolver func(context.Context, int64, string) (CompositeModelOwnership, error)

@@ -83,19 +83,6 @@ func sameAccountRetryDelayFor(failoverErr *service.UpstreamFailoverError, retryC
 	return delay
 }
 
-// wsSameAccountRetryAllowed preserves the WebSocket retry contract: an OAuth
-// 429 deadline or a request-scoped transient failure may use the existing
-// retry budget. The caller checks that the current turn can be replayed.
-func wsSameAccountRetryAllowed(account *service.Account, failoverErr *service.UpstreamFailoverError, retryCount int) bool {
-	if account == nil || failoverErr == nil {
-		return false
-	}
-	if (failoverErr.StatusCode != http.StatusTooManyRequests || failoverErr.SameAccountRetryDeadline.IsZero()) && !failoverErr.RequestScopedTransient {
-		return false
-	}
-	return sameAccountRetryAllowed(failoverErr, retryCount, effectiveSameAccountRetryLimit(failoverErr, account))
-}
-
 func sameAccountRetryAllowed(failoverErr *service.UpstreamFailoverError, retryCount, retryLimit int) bool {
 	if failoverErr == nil || !failoverErr.RetryableOnSameAccount {
 		return false
@@ -284,6 +271,9 @@ func (s *FailoverState) HandleFailoverError(
 	// 同账号重试不算切换账号，粘性会话仅在实际切换时强制缓存计费。
 	retryCount := s.SameAccountRetryCount[accountID]
 	sameAccountRetry := sameAccountRetryAllowed(failoverErr, retryCount, retryLimit)
+	if !sameAccountRetry && failoverErr.SameAccountRetryOnly() {
+		return FailoverExhausted
+	}
 	if needForceCacheBilling(s.hasBoundSession, failoverErr, sameAccountRetry) {
 		s.ForceCacheBilling = true
 	}
@@ -406,6 +396,9 @@ func needForceCacheBilling(hasBoundSession bool, failoverErr *service.UpstreamFa
 // 照常完成计费，但不再为无人接收的响应启动新的上游尝试。
 // 响应尚未提交时把状态码标记为 499（client closed request），供访问日志归类。
 func failoverClientGone(c *gin.Context) bool {
+	if service.OpenAIHeaderWaitDisconnected(c) {
+		return true
+	}
 	if c == nil || c.Request == nil || c.Request.Context().Err() == nil {
 		return false
 	}
@@ -433,4 +426,14 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	case <-time.After(d):
 		return true
 	}
+}
+
+func wsSameAccountRetryAllowed(account *service.Account, failoverErr *service.UpstreamFailoverError, retryCount int) bool {
+	if account == nil || failoverErr == nil {
+		return false
+	}
+	if (failoverErr.StatusCode != http.StatusTooManyRequests || failoverErr.SameAccountRetryDeadline.IsZero()) && !failoverErr.RequestScopedTransient {
+		return false
+	}
+	return sameAccountRetryAllowed(failoverErr, retryCount, effectiveSameAccountRetryLimit(failoverErr, account))
 }

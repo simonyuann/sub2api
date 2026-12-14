@@ -97,17 +97,22 @@ func (s *GeminiMessagesCompatService) DeclaredModelIDs(ctx context.Context, grou
 		return nil, fmt.Errorf("query accounts failed: %w", err)
 	}
 	seen := make(map[string]struct{})
+	declaredAccount := false
 	for i := range accounts {
 		if accounts[i].Platform != PlatformGemini {
 			continue
 		}
+		declaredAccount = true
 		mapping := accounts[i].GetModelMapping()
-		if len(mapping) == 0 {
+		if len(mapping) == 0 && !accounts[i].hasOAuthInitialModelSelection() {
 			return nil, nil
 		}
 		for model := range mapping {
 			seen[model] = struct{}{}
 		}
+	}
+	if !declaredAccount {
+		return nil, nil
 	}
 	models := make([]string, 0, len(seen))
 	for model := range seen {
@@ -191,7 +196,7 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelsEndpoints(ctx contex
 	if selected == nil {
 		return nil, errors.New("no available Gemini accounts")
 	}
-	return s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, selected)
+	return s.hydrateSelectedAccount(ctx, selected, groupID)
 }
 
 // modelsEndpointAccountRank 返回账号在模型接口选号中的优先级，数值越小越优先，顺序见 SelectAccountForModelsEndpoints。
@@ -233,6 +238,12 @@ func (s *GeminiMessagesCompatService) ForwardListModels(ctx context.Context, acc
 // ForwardListModelsWithQuery 读取账号上游的模型列表，并将白名单分页查询参数（pageSize、pageToken）
 // 透传给 AI Studio 兼容上游；Vertex 账号仍返回聚合后的完整列表或内置列表。
 func (s *GeminiMessagesCompatService) ForwardListModelsWithQuery(ctx context.Context, account *Account, query GeminiListModelsQuery) (*UpstreamHTTPResult, error) {
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, err
+	}
+	if !accountAllowedByAPIKeyGroup(ctx, account) {
+		return nil, ErrAPIKeyPrimaryGroupRequired
+	}
 	if account == nil {
 		return nil, errors.New("account is nil")
 	}
@@ -265,6 +276,12 @@ func (s *GeminiMessagesCompatService) ForwardListModelsWithQuery(ctx context.Con
 // Vertex 服务账号在该模型生成请求所用区域的模型列表中查找，找不到时返回 404；该区域为多区域（us/eu）时
 // 查 global 列表，多区域可用性以 vertexModelLocations 为准。Vertex API Key 账号返回内置信息。
 func (s *GeminiMessagesCompatService) ForwardGetModel(ctx context.Context, account *Account, model string) (*UpstreamHTTPResult, error) {
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, err
+	}
+	if !accountAllowedByAPIKeyGroup(ctx, account) {
+		return nil, ErrAPIKeyPrimaryGroupRequired
+	}
 	if account == nil {
 		return nil, errors.New("account is nil")
 	}
@@ -407,12 +424,16 @@ func (s *GeminiMessagesCompatService) listVertexGeminiModels(ctx context.Context
 
 // doGeminiModelsGET 发送模型接口请求并读取响应。响应体上限取 gateway.models_list_read_max_bytes，超出时报错；响应头按配置过滤。
 func (s *GeminiMessagesCompatService) doGeminiModelsGET(req *http.Request, account *Account) (*UpstreamHTTPResult, error) {
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, err
+	}
 	var proxyURL string
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
 
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	s.rateLimitService.observeQualityResponse(req.Context(), account, resp, err)
 	if err != nil {
 		return nil, err
 	}

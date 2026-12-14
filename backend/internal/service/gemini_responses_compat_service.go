@@ -11,6 +11,8 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type geminiOpenAIProtocol int
@@ -21,6 +23,7 @@ const (
 )
 
 type geminiOpenAIForwardOptions struct {
+	toolChoice         json.RawMessage
 	protocol           geminiOpenAIProtocol
 	responseFormat     json.RawMessage
 	includeUsage       bool
@@ -40,6 +43,23 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 	account *Account,
 	body []byte,
 ) (*ForwardResult, error) {
+	if !geminiResponsesAccountAllowed(ctx, account) {
+		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "previous_response_not_found", "previous_response_id", "Previous response owner is unavailable")
+	}
+	if account.UsesGeminiUpstreamBridge() {
+		return s.forwardGeminiCompatible(ctx, c, account, body, APIProtocolResponses)
+	}
+	ctx = context.WithValue(ctx, geminiResponsesServingAccountKey{}, account.ID)
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, err
+	}
+	if !accountAllowedByAPIKeyGroup(ctx, account) {
+		return nil, ErrAPIKeyPrimaryGroupRequired
+	}
+	if err := CheckUpstreamModeration(ctx, c, account); err != nil {
+		return nil, err
+	}
+	body = filterDeepSeekRequest(body, account)
 	startTime := time.Now()
 
 	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
@@ -68,6 +88,15 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
 	}
 
+	// Keep a pool history's key restriction when its continuation is served
+	// through a native Gemini group; changing entry points cannot loosen it.
+	if prevID != "" {
+		stored, stateErr := s.loadGeminiResponsesState(ctx, c, prevID)
+		if stateErr != nil {
+			return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "previous_response_not_found", "previous_response_id", "Previous response state is unavailable")
+		}
+		ctx = context.WithValue(ctx, geminiResponsesStrictAPIKeyContextKey{}, stored.StrictAPIKey)
+	}
 	adaptedBody, clientToolMapping, err := adaptResponsesClientToolsForAnthropic(resolvedBody)
 	if err != nil {
 		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
@@ -104,6 +133,7 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 		protocol:           geminiOpenAIProtocolResponses,
 		responseFormat:     responseFormat,
 		clientToolMapping:  clientToolMapping,
+		toolChoice:         responsesReq.ToolChoice,
 		storeResponseState: shouldStore,
 		resolvedInputItems: resolvedInputItems,
 	})
@@ -115,6 +145,9 @@ func geminiResponseToResponses(
 	rawData []byte,
 	usageOverride *ClaudeUsage,
 ) (*apicompat.ResponsesResponse, *ClaudeUsage, error) {
+	if err := validateGeminiResponsesResult(geminiResp); err != nil {
+		return nil, nil, err
+	}
 	claudeRespMap, usage := convertGeminiToClaudeMessage(geminiResp, originalModel, rawData, true)
 	if usageOverride != nil && (usageOverride.InputTokens > 0 || usageOverride.OutputTokens > 0 || usageOverride.CacheReadInputTokens > 0) {
 		usage = usageOverride
@@ -203,6 +236,12 @@ func (s *GeminiMessagesCompatService) writeGeminiResponsesJSON(
 }
 
 func (s *GeminiMessagesCompatService) writeGeminiResponsesError(c *gin.Context, status int, errType, code, param, message string) error {
+	if c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
+		err := fmt.Errorf("%s", message)
+		state := apicompat.NewAnthropicEventToResponsesState()
+		writeAnthropicCompatResponsesStreamFailure(c, state, apicompat.NewResponsesClientToolStreamRestorer(apicompat.ResponsesClientToolMapping{}), &anthropicCompatStreamFailure{err: err, errType: errType, message: message})
+		return err
+	}
 	MarkResponseCommitted(c)
 	errBody := gin.H{
 		"type":    errType,
@@ -220,4 +259,55 @@ func (s *GeminiMessagesCompatService) writeGeminiResponsesError(c *gin.Context, 
 		"error": errBody,
 	})
 	return fmt.Errorf("%s", message)
+}
+
+func applyGeminiResponsesToolChoice(body []byte, raw json.RawMessage) ([]byte, error) {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return body, nil
+	}
+	choice := gjson.ParseBytes(raw)
+	mode, name := "", ""
+	if choice.Type == gjson.String {
+		switch choice.String() {
+		case "auto":
+			mode = "AUTO"
+		case "none":
+			mode = "NONE"
+		case "required":
+			mode = "ANY"
+		}
+	} else if choice.IsObject() && choice.Get("type").String() == "function" {
+		name = choice.Get("name").String()
+		if name == "" {
+			name = choice.Get("function.name").String()
+		}
+		if name != "" {
+			mode = "ANY"
+		}
+	}
+	if mode == "" {
+		return nil, fmt.Errorf("unsupported tool_choice for Gemini Responses")
+	}
+	declared, found := 0, false
+	for _, tool := range gjson.GetBytes(body, "tools").Array() {
+		for _, function := range tool.Get("functionDeclarations").Array() {
+			declared++
+			found = found || function.Get("name").String() == name
+		}
+	}
+	if mode == "ANY" && (declared == 0 || name != "" && !found) {
+		return nil, fmt.Errorf("tool_choice requires a declared function")
+	}
+	config := map[string]any{"mode": mode}
+	if name != "" {
+		config["allowedFunctionNames"] = []string{name}
+	}
+	return sjson.SetBytes(body, "toolConfig.functionCallingConfig", config)
+}
+
+func validateGeminiResponsesResult(upstream map[string]any) error {
+	if upstream["error"] != nil || extractGeminiFinishReason(upstream) == "" {
+		return fmt.Errorf("gemini response has no valid completion result")
+	}
+	return nil
 }

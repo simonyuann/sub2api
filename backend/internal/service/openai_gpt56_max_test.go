@@ -16,11 +16,23 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestAstraForwardPreservesMaxInPayloadAndUsage(t *testing.T) {
-	for _, requestedModel := range []string{"gpt-6-astra", "astra-public"} {
+func TestForwardPreservesMaxInPayloadAndUsage(t *testing.T) {
+	for _, model := range []struct{ requested, upstream string }{
+		{requested: "gpt-6-astra", upstream: "gpt-6-astra"},
+		{requested: "astra-public", upstream: "gpt-6-astra"},
+		{requested: "gpt-6.3-astra", upstream: "gpt-6.3-astra"},
+		{requested: "astra63-public", upstream: "gpt-6.3-astra"},
+		{requested: "gpt-6.2-astra", upstream: "gpt-6.2-astra"},
+		{requested: "astra62-public", upstream: "gpt-6.2-astra"},
+		{requested: "gpt-6.2-astra-pro", upstream: "gpt-6.2-astra-pro"},
+		{requested: "astra62-pro-public", upstream: "gpt-6.2-astra-pro"},
+		{requested: "gpt-6.2-sol", upstream: "gpt-6.2-sol"},
+		{requested: "sol62-public", upstream: "gpt-6.2-sol"},
+		{requested: "public", upstream: "future-model"},
+	} {
 		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/stream=%t", requestedModel, stream), func(t *testing.T) {
-				response := `{"id":"resp_astra","model":"gpt-6-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":2}}`
+			t.Run(fmt.Sprintf("%s/stream=%t", model.requested, stream), func(t *testing.T) {
+				response := fmt.Sprintf(`{"id":"resp_astra","model":%q,"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":2}}`, model.upstream)
 				contentType := "application/json"
 				if stream {
 					response = "data: {\"type\":\"response.completed\",\"response\":" + response + "}\n\ndata: [DONE]\n\n"
@@ -29,8 +41,9 @@ func TestAstraForwardPreservesMaxInPayloadAndUsage(t *testing.T) {
 				upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK,
 					Header: http.Header{"Content-Type": []string{contentType}}, Body: io.NopCloser(strings.NewReader(response))}}
 				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-				account := rawGPT56ResponsesAPIKeyAccount(requestedModel, "gpt-6-astra")
-				body, err := json.Marshal(map[string]any{"model": requestedModel, "stream": stream, "input": "hello", "reasoning": map[string]string{"effort": "max"}})
+				account := rawGPT56ResponsesAPIKeyAccount(model.requested, model.upstream)
+				account.Status, account.Schedulable = StatusActive, true
+				body, err := json.Marshal(map[string]any{"model": model.requested, "stream": stream, "input": "hello", "reasoning": map[string]string{"effort": "max"}})
 				require.NoError(t, err)
 				c, _ := gin.CreateTestContext(httptest.NewRecorder())
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(body)))
@@ -38,7 +51,7 @@ func TestAstraForwardPreservesMaxInPayloadAndUsage(t *testing.T) {
 				result, err := svc.Forward(context.Background(), c, account, body)
 				require.NoError(t, err)
 				require.NotNil(t, result)
-				require.Equal(t, "gpt-6-astra", gjson.GetBytes(upstream.lastBody, "model").String())
+				require.Equal(t, model.upstream, gjson.GetBytes(upstream.lastBody, "model").String())
 				require.Equal(t, "max", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
 				require.NotNil(t, result.ReasoningEffort)
 				require.Equal(t, "max", *result.ReasoningEffort)
@@ -65,6 +78,15 @@ func TestNormalizeOpenAIReasoningEffortForMaxCapableModels(t *testing.T) {
 		want  string
 	}{
 		{name: "Astra 保留 max", raw: "max", model: "gpt-6-astra", want: "max"},
+		{name: "Astra 6.2 保留 max", raw: "max", model: "gpt-6.2-astra", want: "max"},
+		{name: "Astra 6.2 提供商与大小写变体", raw: " MAX ", model: " openai/GPT-6.2-ASTRA ", want: "max"},
+		{name: "Astra 6.2 下划线日期变体", raw: "max", model: "gpt_6.2_astra_2026_11_16", want: "max"},
+		{name: "Astra 6.2 强度后缀", raw: "max", model: "gpt-6.2-astra-max", want: "max"},
+		{name: "Astra 6.2 保留 xhigh", raw: "xhigh", model: "gpt-6.2-astra", want: "xhigh"},
+		{name: "Astra 6.2 保留 low", raw: "low", model: "gpt-6.2-astra", want: "low"},
+		{name: "不匹配 Astra 名称前缀碰撞", raw: "max", model: "gpt-6.2-astral", want: "max"},
+		{name: "不扩展未知版本", raw: "max", model: "gpt-6.20-astra", want: "max"},
+		{name: "不扩展未知 6.2 家族", raw: "max", model: "gpt-6.2-unknown", want: "max"},
 		{name: "Sol 保留 max", raw: "max", model: "gpt-5.6-sol", want: "max"},
 		{name: "Terra 保留 max", raw: "max", model: "openai/gpt-5.6-terra", want: "max"},
 		{name: "Luna 后缀保留 max", raw: "max", model: "gpt-5.6-luna-2026-07-09", want: "max"},
@@ -72,9 +94,20 @@ func TestNormalizeOpenAIReasoningEffortForMaxCapableModels(t *testing.T) {
 		{name: "DeepSeek Flash 保留 max", raw: "max", model: "deepseek-flash", want: "max"},
 		{name: "Kimi K31 Pro 保留 max", raw: "max", model: "k3.1-pro", want: "max"},
 		{name: "Kimi K31 Highspeed 保留 max", raw: "max", model: "kimi/k3.1-pro-highspeed", want: "max"},
-		{name: "未知 K31 别名不扩展", raw: "max", model: "k3.1", want: "xhigh"},
-		{name: "未知 K31 后缀不扩展", raw: "max", model: "k3.1-pro-preview", want: "xhigh"},
+		{name: "未知别名保留 max", raw: "max", model: "k3.1", want: "max"},
+		{name: "未知后缀保留 max", raw: "max", model: "k3.1-pro-preview", want: "max"},
+		{name: "未来模型保留 max", raw: " MAX ", model: "provider/gpt-7-next", want: "max"},
+		{name: "缺少模型信息保留 max", raw: "max", model: "", want: "max"},
+		{name: "相似版本不降档", raw: "max", model: "gpt-5.50", want: "max"},
+		{name: "第三方名称不降档", raw: "max", model: "custom-gpt-5.4", want: "max"},
+		{name: "未知变体不降档", raw: "max", model: "gpt-5.4-custom", want: "max"},
+		{name: "旧版日期快照", raw: "max", model: "openai/gpt-5.4-2026-03-05", want: "xhigh"},
+		{name: "旧版变体", raw: "max", model: "openai/GPT-5.3-CODEX-max", want: "xhigh"},
 		{name: "旧 GPT 模型沿用 xhigh", raw: "max", model: "gpt-5.5", want: "xhigh"},
+	}
+
+	for _, unknown := range []string{"gpt-6.2-astral", "gpt-6.20-astra", "gpt-6.2-unknown"} {
+		require.Empty(t, normalizeOpenAIGPT62Model(unknown))
 	}
 
 	for _, tt := range tests {
@@ -108,23 +141,32 @@ func TestNormalizeOpenAICodexCompactReasoningEffortForAccountScopesCompatibility
 		want    string
 	}{
 		{
-			name:    "OpenAI OAuth compact 降级",
-			path:    "/openai/v1/responses/compact",
-			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth},
+			name: "OpenAI OAuth compact 降级",
+			path: "/openai/v1/responses/compact",
+			account: &Account{
+				Status:      StatusActive,
+				Schedulable: true,
+				Platform:    PlatformOpenAI, Type: AccountTypeOAuth},
 			changed: true,
 			want:    "xhigh",
 		},
 		{
-			name:    "OpenAI OAuth 普通请求保留",
-			path:    "/openai/v1/responses",
-			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth},
-			want:    "max",
+			name: "OpenAI OAuth 普通请求保留",
+			path: "/openai/v1/responses",
+			account: &Account{
+				Status:      StatusActive,
+				Schedulable: true,
+				Platform:    PlatformOpenAI, Type: AccountTypeOAuth},
+			want: "max",
 		},
 		{
-			name:    "OpenAI API Key compact 保留",
-			path:    "/openai/v1/responses/compact",
-			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
-			want:    "max",
+			name: "OpenAI API Key compact 保留",
+			path: "/openai/v1/responses/compact",
+			account: &Account{
+				Status:      StatusActive,
+				Schedulable: true,
+				Platform:    PlatformOpenAI, Type: AccountTypeAPIKey},
+			want: "max",
 		},
 		{
 			name:    "Grok OAuth compact 保留",
@@ -162,6 +204,9 @@ func TestOpenAIGatewayServiceForwardPreservesGPT56MaxEffort(t *testing.T) {
 	cfg.Security.URLAllowlist.Enabled = false
 	svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
 	account := &Account{
+		Status:      StatusActive,
+		Schedulable: true,
+
 		ID:          7,
 		Name:        "openai-apikey",
 		Platform:    PlatformOpenAI,
@@ -201,6 +246,9 @@ func TestOpenAIGatewayServiceForwardPreservesMappedGPT56MaxEffort(t *testing.T) 
 	cfg.Security.URLAllowlist.Enabled = false
 	svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
 	account := &Account{
+		Status:      StatusActive,
+		Schedulable: true,
+
 		ID:          9,
 		Name:        "openai-apikey-mapped",
 		Platform:    PlatformOpenAI,

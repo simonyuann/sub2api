@@ -96,11 +96,11 @@ func (u *attemptPolicyUpstream) respondFor(req *http.Request, body []byte) *http
 		// Responses JSON 对象（含 id，供响应→账号绑定与 usage 解析）。
 		if gjson.GetBytes(body, "stream").Bool() {
 			sse := "event: response.completed\n" +
-				`data: {"type":"response.completed","response":{"id":"resp_pin","object":"response","status":"completed","model":"deepseek-chat","output":[],"usage":{"input_tokens":200000,"output_tokens":100000,"total_tokens":300000}}}` + "\n\n"
+				`data: {"type":"response.completed","response":{"id":"resp_pin","object":"response","status":"completed","model":"deepseek-chat","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":200000,"output_tokens":100000,"total_tokens":300000}}}` + "\n\n"
 			return compositeDispatchResponse("text/event-stream", sse)
 		}
 		return compositeDispatchResponse("application/json",
-			`{"id":"resp_pin","object":"response","status":"completed","model":"deepseek-chat","output":[],"usage":{"input_tokens":200000,"output_tokens":100000,"total_tokens":300000}}`)
+			`{"id":"resp_pin","object":"response","status":"completed","model":"deepseek-chat","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":200000,"output_tokens":100000,"total_tokens":300000}}`)
 	}
 	return compositeDispatchResponse("application/json", `{"id":"resp_pin","object":"chat.completion","model":"deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":200000,"completion_tokens":100000,"total_tokens":300000}}`)
 }
@@ -268,8 +268,13 @@ func (c *attemptPolicyStickyCache) RefreshSessionTTL(context.Context, int64, str
 func (c *attemptPolicyStickyCache) DeleteSessionAccountID(_ context.Context, groupID int64, sessionHash string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.deleteCnt++
-	delete(c.bindings, fmt.Sprintf("%d:%s", groupID, sessionHash))
+	// The fork removes obsolete legacy cache keys during CAS binding. Count
+	// deletion of an actual binding, so the oracle still catches delete/re-add churn.
+	key := fmt.Sprintf("%d:%s", groupID, sessionHash)
+	if _, exists := c.bindings[key]; exists {
+		c.deleteCnt++
+	}
+	delete(c.bindings, key)
 	return nil
 }
 
@@ -381,6 +386,8 @@ func newCompositePoolAttemptPolicyRouter(t *testing.T, in attemptPolicyRouterInp
 
 	cfg := &config.Config{RunMode: config.RunModeStandard}
 	cfg.Default.RateMultiplier = 1
+	// Plain pool protocol fixture; encrypted owner enforcement has separate regressions.
+	cfg.Gateway.OpenAILegacyCompatibilityMode = true
 	cfg.Gateway.MaxBodySize = 1024 * 1024
 	cfg.Gateway.TextMaxBodySize = 1024 * 1024
 	cfg.Gateway.MaxAccountSwitches = 3
@@ -408,8 +415,12 @@ func newCompositePoolAttemptPolicyRouter(t *testing.T, in attemptPolicyRouterInp
 
 	billingService := service.NewBillingService(cfg, nil)
 	pricingResolver := service.NewModelPricingResolver(nil, billingService)
+	var rpmCache service.UserRPMCache
+	if in.rpmCache != nil {
+		rpmCache = in.rpmCache
+	}
 	billingCache := service.NewBillingCacheService(
-		in.quotaCache, nil, nil, nil, in.rpmCache, nil, cfg, &attemptPolicyQuotaRepo{})
+		in.quotaCache, nil, nil, nil, rpmCache, nil, cfg, &attemptPolicyQuotaRepo{})
 	concurrencyService := service.NewConcurrencyService(&compositeDispatchConcurrencyCache{})
 	deferred := &service.DeferredService{}
 
@@ -422,7 +433,7 @@ func newCompositePoolAttemptPolicyRouter(t *testing.T, in attemptPolicyRouterInp
 		compositeResolver, nil, nil,
 	)
 	openAIGateway := service.NewOpenAIGatewayService(
-		repo, nil, nil, in.userRepo, nil, nil, in.stickyCache, cfg, nil, concurrencyService,
+		repo, nil, nil, nil, in.userRepo, nil, nil, in.stickyCache, cfg, nil, concurrencyService,
 		billingService, nil, billingCache, in.upstream, deferred,
 		nil, nil, pricingResolver, channelSvc, nil, nil, &attemptPolicyQuotaRepo{},
 	)
@@ -446,7 +457,7 @@ func newCompositePoolAttemptPolicyRouter(t *testing.T, in attemptPolicyRouterInp
 		handlers,
 		servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
 			groupID := group.ID
-			c.Set(string(servermiddleware.ContextKeyAPIKey), &service.APIKey{
+			c.Set(string(servermiddleware.ContextKeyAPIKey), &service.APIKey{AllowLongContext: true,
 				ID:      attemptPolicyAPIKey,
 				GroupID: &groupID,
 				User:    &service.User{ID: attemptPolicyUserID, Status: service.StatusActive},
@@ -591,8 +602,8 @@ func TestCompositePoolAttemptPolicyDenyDoesNotDoubleCountRPM(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.Len(t, upstream.hosts(), 1, "failover via policy mask must end in exactly one paid attempt")
-	require.Equal(t, 1, rpmCache.total(),
-		"RPM must be counted once at admission; policy deny re-selection must not re-run CheckBillingEligibility")
+	require.Equal(t, 1, rpmCache.group, "group RPM must be counted once across policy reselection")
+	require.Equal(t, 1, rpmCache.user, "fork counts unlimited user RPM too, exactly once")
 }
 
 // ── 4) 公开模型 → 选中平台渠道映射 → 账号 mapping，按 attempt 独立 ───────────

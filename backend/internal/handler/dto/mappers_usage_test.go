@@ -8,6 +8,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUsageLogFromService_ImageFailureIsOptionalAndSafeForBothAudiences(t *testing.T) {
+	log := &service.UsageLog{ImageFailureReason: "safety_rejected"}
+	for _, mapped := range []any{UsageLogFromService(log), UsageLogFromServiceAdmin(log)} {
+		data, err := json.Marshal(mapped)
+		require.NoError(t, err)
+		require.Contains(t, string(data), `"image_failure_reason":"safety_rejected"`)
+		require.NotContains(t, string(data), `"error_message"`)
+	}
+	data, err := json.Marshal(UsageLogFromService(&service.UsageLog{}))
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "image_failure_reason", "unknown must not be represented as success or failure")
+}
+
 func TestUsageLogFromService_IncludesOpenAIWSMode(t *testing.T) {
 	t.Parallel()
 
@@ -153,6 +166,14 @@ func TestUsageLogFromService_UsesRequestedModelAndKeepsUpstreamAdminOnly(t *test
 	require.NotContains(t, string(userJSON), "upstream_model")
 	require.NotContains(t, string(userJSON), "upstream_response_model")
 	require.NotContains(t, string(userJSON), "upstream_model_mismatch")
+
+	visible := UsageLogFromServiceForUser(log, true)
+	visibleJSON, err := json.Marshal(visible)
+	require.NoError(t, err)
+	require.Contains(t, string(visibleJSON), `"upstream_response_model":"claude-sonnet-4-20250513"`)
+	require.NotContains(t, string(visibleJSON), `"upstream_model"`)
+	require.NotContains(t, string(visibleJSON), "upstream_model_mismatch")
+	require.NotContains(t, string(visibleJSON), "model_mapping_chain")
 
 	adminJSON, err := json.Marshal(adminDTO)
 	require.NoError(t, err)

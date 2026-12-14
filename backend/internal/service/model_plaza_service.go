@@ -34,9 +34,8 @@ type PlazaModel struct {
 
 // PlazaGroup 模型广场中以分组为顶层的条目。
 //
-// 与 AvailableGroupRef 相比多了 Description 与 Models；Models 来自该分组关联渠道的
-// 支持模型（普通分组按分组平台隔离，Composite 分组展开关联渠道已配置的
-// 具体平台），与「可用渠道」页口径一致。
+// 与 AvailableGroupRef 相比多了 Description 与 Models；Models 合并该分组的
+// 网关账号目录与关联渠道模型，普通分组按平台隔离，Composite 分组保留具体平台。
 type PlazaGroup struct {
 	ID                 int64
 	Name               string
@@ -64,7 +63,7 @@ type PlazaGroup struct {
 
 // ModelPlazaService 聚合模型广场数据。
 //
-// 模型枚举来自渠道配置；token 模型的展示单价与阶梯由 BillingService 的阶梯表
+// 模型枚举来自网关账号目录及渠道配置；token 模型的展示单价与阶梯由 BillingService 的阶梯表
 // 查询给出（与扣费走同一条解析链与计费函数），图片/按次模型沿用渠道/分组档位价。
 type ModelPlazaService struct {
 	channelRepo    ChannelRepository
@@ -72,6 +71,7 @@ type ModelPlazaService struct {
 	pricingService *PricingService
 	billingService *BillingService
 	resolver       *ModelPricingResolver
+	gatewayService *GatewayService
 }
 
 // NewModelPlazaService 创建模型广场服务。
@@ -81,6 +81,7 @@ func NewModelPlazaService(
 	pricingService *PricingService,
 	billingService *BillingService,
 	resolver *ModelPricingResolver,
+	gatewayService *GatewayService,
 ) *ModelPlazaService {
 	return &ModelPlazaService{
 		channelRepo:    channelRepo,
@@ -88,13 +89,13 @@ func NewModelPlazaService(
 		pricingService: pricingService,
 		billingService: billingService,
 		resolver:       resolver,
+		gatewayService: gatewayService,
 	}
 }
 
 // ListGroups 返回模型广场数据：每个活跃分组附带其可用模型与定价。
 //
-// 模型枚举口径与 ListAvailable 一致（Active 渠道、SupportedModels ∪ 全局定价回落、
-// 平台隔离），仅把顶层从渠道换成分组：
+// 合并网关模型目录与 Active 渠道专用模型，按分组平台和模型白名单隔离：
 //   - 渠道按 lower(name) 排序后遍历，保证同名模型去重结果确定；
 //   - 同分组同名模型「先见者胜」，仅当已存条目无定价而新条目有定价时升级替换；
 //   - token 模型的单价与阶梯按实收口径合成（见 ResolveContextPricingSchedule），
@@ -152,6 +153,23 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 	}
 	// modelIdx[groupID][platform+modelName] = index into byGroup[groupID].Models
 	modelIdx := make(map[int64]map[modelKey]int, len(groups))
+	// One fresh account snapshot also filters priced channel entries. Do not
+	// reinterpret a failed read or a closed empty account set as an open catalog.
+	accountPolicies := make(map[int64][]Account)
+	if s.gatewayService != nil && s.gatewayService.accountRepo != nil {
+		reader, ok := s.gatewayService.accountRepo.(interface {
+			ListSchedulableModelCatalogByGroupIDs(context.Context, []int64) (map[int64][]Account, error)
+		})
+		if !ok {
+			return nil, fmt.Errorf("batched account model catalog is unavailable")
+		}
+		var err error
+		accountPolicies, err = reader.ListSchedulableModelCatalogByGroupIDs(ctx, order)
+		if err != nil {
+			return nil, fmt.Errorf("list account model catalog: %w", err)
+		}
+	}
+
 	for i := range channels {
 		ch := &channels[i]
 		if ch.Status != StatusActive {
@@ -180,6 +198,9 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 				} else if m.Platform != pg.Platform {
 					continue
 				}
+				if accounts, checked := accountPolicies[gid]; checked && !plazaChannelModelAllowed(accounts, groupEnt[gid], ch, m) {
+					continue
+				}
 				key := modelKey{platform: m.Platform, name: m.Name}
 				if at, seen := idx[key]; seen {
 					// 先见者胜；仅当已存条目无定价而新条目有定价时升级。
@@ -202,6 +223,29 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 	out := make([]PlazaGroup, 0, len(order))
 	for _, gid := range order {
 		pg := byGroup[gid]
+		g := groupEnt[gid]
+		// 渠道提供专用模型与定价；账号模型目录补齐未配置渠道的普通分组。
+		idx := modelIdx[gid]
+		if idx == nil {
+			idx = make(map[modelKey]int)
+		}
+		accountModels := plazaAccountModels(g, accountPolicies[gid])
+		for _, m := range accountModels {
+			key := modelKey{platform: m.Platform, name: m.Name}
+			if _, seen := idx[key]; seen {
+				continue
+			}
+			idx[key] = len(pg.Models)
+			pg.Models = append(pg.Models, PlazaModel{Name: m.Name, Platform: m.Platform})
+		}
+		// 渠道模型同样遵守分组准入限制；通配模式不能作为可调用模型卡片展示。
+		models := make([]PlazaModel, 0, len(pg.Models))
+		for _, m := range pg.Models {
+			if strings.TrimSpace(m.Name) != "" && !strings.Contains(m.Name, "*") && g.ModelAllowlist.Allows(m.Name) {
+				models = append(models, m)
+			}
+		}
+		pg.Models = models
 		if len(pg.Models) == 0 {
 			continue
 		}
@@ -211,7 +255,6 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 			}
 			return pg.Models[i].Platform < pg.Models[j].Platform
 		})
-		g := groupEnt[gid]
 		for j := range pg.Models {
 			s.fillDisplayPricing(ctx, &pg.Models[j], g)
 			pg.Models[j].OfficialPricing = s.lookupOfficialPricing(ctx, pg.Models[j].Name, officialMemo)
@@ -226,6 +269,52 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 		return out[i].Name < out[j].Name
 	})
 	return out, nil
+}
+
+// accountModels 使用网关的账号枚举和平台目录，不向上游发起模型发现请求。
+// 无可调度账号的平台不生成目录；现有渠道条目仍独立展示。
+func plazaAccountModels(g *Group, accounts []Account) []SupportedModel {
+	platforms := make(map[string]struct{})
+	for i := range accounts {
+		platform := accounts[i].Platform
+		if g.Platform != PlatformComposite {
+			if platform != g.Platform && !mixedListingAccountAllowed(g.Platform, &accounts[i]) {
+				continue
+			}
+			platform = g.Platform
+		}
+		platforms[platform] = struct{}{}
+	}
+	var out []SupportedModel
+	for platform := range platforms {
+		ids := availableModelsFromAccounts(accounts, &g.ID, platform)
+		// 复用 /v1/models 对未映射账号的平台目录；CN 供应商仅枚举账号映射。
+		if ids == nil && !IsMultiProtocolAPIKeyProvider(platform) {
+			ids = DefaultModelIDsForPlatform(platform)
+		}
+		if g.ModelAllowlistEnabled() {
+			source := ids
+			if !IsMultiProtocolAPIKeyProvider(platform) {
+				source = ModelListingSource(platform, ids, DefaultModelIDsForPlatform(platform))
+			}
+			ids = g.ModelAllowlist.FilterForListing(source)
+		}
+		for _, id := range ids {
+			// 默认目录及白名单展开仍须有账号能够在本分组服务该模型，
+			// 不能把空枚举或平台默认值当成账号分组限制的豁免。
+			for i := range accounts {
+				account := &accounts[i]
+				if account.Platform != platform && (!mixedListingAccountAllowed(platform, account) || !mixedListingModelAllowed(platform, id)) {
+					continue
+				}
+				if account.IsModelSupportedInGroup(&g.ID, id) {
+					out = append(out, SupportedModel{Name: id, Platform: platform})
+					break
+				}
+			}
+		}
+	}
+	return out
 }
 
 // fillDisplayPricing 把模型的展示定价换成实收口径：
@@ -263,6 +352,7 @@ func (s *ModelPlazaService) fillDisplayPricing(ctx context.Context, m *PlazaMode
 func plazaPricingFromSchedule(raw *ChannelModelPricing, sched *ContextPricingSchedule) *ChannelModelPricing {
 	out := &ChannelModelPricing{BillingMode: BillingModeToken}
 	if raw != nil {
+		out.ImageMinimumCharge = raw.ImageMinimumCharge
 		out.ImageInputPrice = raw.ImageInputPrice
 		out.ImageOutputPrice = raw.ImageOutputPrice
 		out.PerRequestPrice = raw.PerRequestPrice
@@ -357,8 +447,13 @@ func (s *ModelPlazaService) lookupOfficialPricing(ctx context.Context, modelName
 	if cached, ok := memo[modelName]; ok {
 		return cached
 	}
+	// 广场兼容别名使用对应官方模型的参考价；客户价仍由原模型的分组/渠道配置决定。
+	officialModel := modelName
+	if strings.EqualFold(strings.TrimSpace(modelName), "deepseek-pro") {
+		officialModel = "deepseek-v4-pro"
+	}
 	var result *PlazaOfficialPricing
-	if mp, err := s.billingService.GetModelPricing(modelName); err == nil && mp != nil {
+	if mp, err := s.billingService.GetModelPricing(officialModel); err == nil && mp != nil {
 		result = &PlazaOfficialPricing{
 			InputPrice:      nonZeroPtr(mp.InputPricePerToken),
 			OutputPrice:     nonZeroPtr(mp.OutputPricePerToken),
@@ -371,7 +466,7 @@ func (s *ModelPlazaService) lookupOfficialPricing(ctx context.Context, modelName
 		}
 		result.CacheWrite12hPrice = mp.CacheCreation12hPricePerToken
 		if s.resolver != nil {
-			sched, schedErr := s.billingService.ResolveContextPricingSchedule(ctx, s.resolver, ContextPricingScheduleInput{Model: modelName})
+			sched, schedErr := s.billingService.ResolveContextPricingSchedule(ctx, s.resolver, ContextPricingScheduleInput{Model: officialModel})
 			if schedErr == nil && sched != nil && len(sched.Tiers) > 1 {
 				result.Intervals = plazaIntervalsFromTiers(sched.Tiers)
 			}

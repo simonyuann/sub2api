@@ -11,7 +11,9 @@ import (
 // account in the group for the given platform (e.g. PlatformOpenAI,
 // PlatformGrok). The platform scopes the candidate pool so distinct
 // OpenAI-compatible platforms do not cross-contaminate diagnosis results.
-// The query bypasses scheduler snapshots and ignores transient runtime state.
+// The query bypasses scheduler snapshots and all expiring observations, including
+// upstream model rejections. They still block scheduling until expiry, but do
+// not establish that the group's configuration cannot serve the model.
 //
 // Safe to call on the error path: returns {true,true} on any internal
 // failure or when the inputs preclude meaningful diagnosis (empty model,
@@ -47,8 +49,14 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 	}
 
 	queryGroupID := groupID
+	if primary, restricted := primaryOnlyGroupFromContext(ctx); restricted {
+		if groupID != nil && *groupID != primary {
+			return ModelAvailabilityDiagnosis{Complete: true}
+		}
+		queryGroupID = &primary
+	}
 	includeGrouped := false
-	if s.cfg.UsesSharedSimpleModePool() {
+	if simpleModeAccountScope(ctx, s.cfg) {
 		queryGroupID = nil
 		includeGrouped = true
 	}
@@ -62,6 +70,10 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 	if queryGroupID != nil {
 		key.groupID = *queryGroupID
 	}
+	if groupID != nil {
+		key.requestGroupID = *groupID
+	}
+	key.primaryOnlyGroupID, _ = primaryOnlyGroupFromContext(ctx)
 	return s.modelAvailabilityDiagCache.getOrLoad(key, func() (ModelAvailabilityDiagnosis, bool) {
 		accounts, err := s.accountRepo.ListModelAvailabilityCandidates(
 			ctx,
@@ -70,20 +82,22 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 			includeGrouped,
 		)
 		if err != nil {
-			// Conservative fallback so the caller keeps returning 503; we do
-			// not want a transient lookup failure to flip into 404
-			// model_not_found. Do not cache the failure: the next request
-			// retries.
+			// Conservative fallback so the caller keeps returning 503; we do not
+			// want a transient lookup failure to flip into 404 model_not_found.
 			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}, false
 		}
 
-		diag := ModelAvailabilityDiagnosis{}
+		diag := ModelAvailabilityDiagnosis{Complete: true}
+		now := time.Now()
 		var earliestRecovery time.Duration
 		// A supporting account with no persisted cooldown is waiting on a runtime
 		// filter (quota, RPM, window cost, ...) whose recovery time is unknown, so
 		// the pool-level hint must be omitted rather than inflated by a cooling peer.
 		hasUncooledCandidate := false
 		for i := range accounts {
+			if !accountAllowedByAPIKeyGroup(ctx, &accounts[i]) {
+				continue
+			}
 			diag.HasAccountsInPool = true
 			if isRetiredOpenAISubscriptionModel(&accounts[i], resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], requestedModel, false)) {
 				diag.HasRetiredSubscriptionModel = true
@@ -92,8 +106,9 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 			if poolActive {
 				supported = openAISchedulingModelSupported(ctx, &accounts[i], requestedModel, false)
 			} else {
-				supported = accounts[i].IsModelSupported(requestedModel)
+				supported = accounts[i].IsModelSupportedInGroup(groupID, requestedModel)
 			}
+			diag.recordAccount(&accounts[i], supported, now)
 			if supported {
 				diag.HasModelSupport = true
 				if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {

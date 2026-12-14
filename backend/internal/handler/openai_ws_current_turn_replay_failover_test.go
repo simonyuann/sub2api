@@ -109,7 +109,7 @@ func TestOpenAIResponsesWebSocket_CurrentTurnReplayAfterContinuationIsNotRejecte
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCacheSvc.Stop)
 	gatewaySvc := service.NewOpenAIGatewayService(
-		accountRepo, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
+		accountRepo, nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
 		service.NewBillingService(cfg, nil), rateLimitSvc, billingCacheSvc,
 		upstream, &service.DeferredService{},
 		nil, nil, nil, nil, nil, nil, nil,
@@ -129,7 +129,7 @@ func TestOpenAIResponsesWebSocket_CurrentTurnReplayAfterContinuationIsNotRejecte
 		concurrencyHelper:   NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second),
 		maxAccountSwitches:  2,
 	}
-	apiKey := &service.APIKey{
+	apiKey := &service.APIKey{AllowLongContext: true,
 		ID: 1891, GroupID: &groupID,
 		User:  &service.User{ID: 1791, Status: service.StatusActive},
 		Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive},
@@ -140,7 +140,11 @@ func TestOpenAIResponsesWebSocket_CurrentTurnReplayAfterContinuationIsNotRejecte
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 1})
 		c.Next()
 	})
-	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
+	handlerDone := make(chan struct{}, 2)
+	router.GET("/openai/v1/responses", func(c *gin.Context) {
+		h.ResponsesWebSocket(c)
+		handlerDone <- struct{}{}
+	})
 	srv := httptest.NewServer(router)
 	defer srv.Close()
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/openai/v1/responses"
@@ -179,6 +183,16 @@ func TestOpenAIResponsesWebSocket_CurrentTurnReplayAfterContinuationIsNotRejecte
 	require.NoError(t, err)
 	require.Equal(t, "resp_f1_seed", gjson.GetBytes(msg, "response.id").String(), string(msg))
 	require.NoError(t, c1.Close(coderws.StatusNormalClosure, "done"))
+	// The socket reader can acknowledge close before the turn's AfterTurn
+	// callback and response-account binding finish. Establish the seed fixture
+	// at handler return, then verify the real binding before reconnecting.
+	select {
+	case <-handlerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("seed websocket handler did not finish")
+	}
+	require.True(t, gatewaySvc.HasPreviousResponseBinding(context.Background(), &groupID, "resp_f1_seed"),
+		"seed response must retain its delivered account binding after handler cleanup")
 
 	// Continuation connection: first frame continues resp_f1_seed (sticky hit 9921).
 	c2 := dial()

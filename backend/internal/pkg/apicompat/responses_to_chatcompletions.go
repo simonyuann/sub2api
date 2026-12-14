@@ -31,9 +31,7 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 		ServiceTier: resp.ServiceTier,
 	}
 
-	var contentText string
-	var refusalText string
-	var reasoningText string
+	var contentParts, refusalParts, reasoningParts []string
 	var toolCalls []ChatToolCall
 	var annotations []ChatAnnotation
 	textRuneOffset := 0
@@ -52,11 +50,11 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 						}
 					}
 					if part.Text != "" {
-						contentText += part.Text
+						contentParts = append(contentParts, part.Text)
 						textRuneOffset += len([]rune(part.Text))
 					}
 				case part.Type == "refusal" && part.Refusal != "":
-					refusalText += part.Refusal
+					refusalParts = append(refusalParts, part.Refusal)
 				}
 			}
 		case "function_call":
@@ -81,25 +79,28 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 				},
 			})
 		case "reasoning":
-			reasoningText += responsesReasoningText(item)
+			if text := responsesReasoningText(item); text != "" {
+				reasoningParts = append(reasoningParts, text)
+			}
 		case "web_search_call":
 			// silently consumed — results already incorporated into text output
 		}
 	}
 
-	msg := ChatMessage{Role: "assistant", Refusal: refusalText}
+	msg := ChatMessage{
+		Role:             "assistant",
+		Refusal:          strings.Join(refusalParts, ""),
+		ReasoningContent: strings.Join(reasoningParts, ""),
+	}
 	if len(toolCalls) > 0 {
 		msg.ToolCalls = toolCalls
 	}
 	if len(annotations) > 0 {
 		msg.Annotations = annotations
 	}
-	if contentText != "" {
-		raw, _ := json.Marshal(contentText)
+	if len(contentParts) > 0 {
+		raw, _ := json.Marshal(strings.Join(contentParts, ""))
 		msg.Content = raw
-	}
-	if reasoningText != "" {
-		msg.ReasoningContent = reasoningText
 	}
 
 	finishReason := responsesStatusToChatFinishReason(resp.Status, resp.IncompleteDetails, toolCalls)
@@ -155,7 +156,6 @@ type ResponsesEventToChatState struct {
 	NextToolCallIndex      int         // next sequential tool_call index to assign
 	OutputIndexToToolIndex map[int]int // Responses output_index → Chat tool_calls index
 	OutputIndexToArguments map[int]string
-	argumentBuffers        map[int]*strings.Builder
 	IncludeUsage           bool
 	Usage                  *ChatUsage
 
@@ -364,7 +364,7 @@ func resToChatHandleFuncArgsDelta(evt *ResponsesStreamEvent, state *ResponsesEve
 	if !ok {
 		return nil
 	}
-	state.OutputIndexToArguments[evt.OutputIndex] = appendIndexedStreamString(&state.argumentBuffers, evt.OutputIndex, state.OutputIndexToArguments[evt.OutputIndex], evt.Delta)
+	state.OutputIndexToArguments[evt.OutputIndex] += evt.Delta
 
 	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
 		ToolCalls: []ChatToolCall{{
@@ -393,7 +393,6 @@ func resToChatHandleFuncArgsDone(evt *ResponsesStreamEvent, state *ResponsesEven
 
 	remainder := completed[len(current):]
 	state.OutputIndexToArguments[evt.OutputIndex] = completed
-	delete(state.argumentBuffers, evt.OutputIndex)
 	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
 		ToolCalls: []ChatToolCall{{
 			Index: &idx,

@@ -14,13 +14,13 @@ func ExtractContentModerationText(protocol string, body []byte) string {
 }
 
 func ExtractContentModerationInput(protocol string, body []byte) ContentModerationInput {
-	return extractContentModerationInput(protocol, body, true)
+	return extractContentModerationInput(protocol, body, true, false)
 }
 
 // Keyword checks share semantic moderation's current-user boundaries, but must
 // inspect client-supplied reminder blocks as ordinary user text.
 func extractContentModerationKeywordText(protocol string, body []byte) string {
-	return extractContentModerationInput(protocol, body, false).Text
+	return extractContentModerationInput(protocol, body, false, false).Text
 }
 
 type moderationTextCollector struct {
@@ -28,22 +28,23 @@ type moderationTextCollector struct {
 	keywordParts    *[]string
 }
 
-func extractContentModerationInput(protocol string, body []byte, filterReminders bool) ContentModerationInput {
-	return extractContentModerationInputCore(protocol, body, filterReminders, true, nil)
+func extractContentModerationInput(protocol string, body []byte, filterReminders, recovered bool) ContentModerationInput {
+	return extractContentModerationInputCore(protocol, body, filterReminders, true, nil, recovered)
 }
 
 // extractContentModerationInputFast 单次遍历请求体，同时产出语义审核输入（过滤 <system-reminder>）与本地关键词文本（保留 <system-reminder>）。
-func extractContentModerationInputFast(protocol string, body []byte, includeKeywords, includeImages bool) (ContentModerationInput, string) {
+func extractContentModerationInputFast(protocol string, body []byte, includeKeywords, includeImages bool, recoveredContext ...bool) (ContentModerationInput, string) {
+	recovered := len(recoveredContext) > 0 && recoveredContext[0]
 	var kwParts []string
 	var kwPtr *[]string
 	if includeKeywords {
 		kwPtr = &kwParts
 	}
-	content := extractContentModerationInputCore(protocol, body, true, includeImages, kwPtr)
+	content := extractContentModerationInputCore(protocol, body, true, includeImages, kwPtr, recovered)
 	return content, normalizeContentModerationText(strings.Join(kwParts, "\n"))
 }
 
-func extractContentModerationInputCore(protocol string, body []byte, filterReminders, includeImages bool, keywordParts *[]string) ContentModerationInput {
+func extractContentModerationInputCore(protocol string, body []byte, filterReminders, includeImages bool, keywordParts *[]string, recovered bool) ContentModerationInput {
 	collector := moderationTextCollector{filterReminders: filterReminders, keywordParts: keywordParts}
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return ContentModerationInput{}
@@ -60,7 +61,14 @@ func extractContentModerationInputCore(protocol string, body []byte, filterRemin
 	case ContentModerationProtocolOpenAIChat:
 		collector.collectLastRoleMessage(gjson.GetBytes(body, "messages"), "user", &parts, imagesPtr)
 	case ContentModerationProtocolOpenAIResponses:
-		collector.collectLastResponsesInput(gjson.GetBytes(body, "input"), &parts, imagesPtr)
+		if recovered {
+			// A rebuilt task can end in a gateway-authored historical user
+			// marker. Audit its recovered context, not only that final marker.
+			collector.collectRecoveredResponsesValue(gjson.GetBytes(body, "instructions"), &parts, imagesPtr)
+			collector.collectRecoveredResponsesValue(gjson.GetBytes(body, "input"), &parts, imagesPtr)
+		} else {
+			collector.collectLastResponsesInput(gjson.GetBytes(body, "input"), &parts, imagesPtr)
+		}
 	case ContentModerationProtocolGemini:
 		collector.collectLastGeminiContent(gjson.GetBytes(body, "contents"), &parts, imagesPtr)
 	case ContentModerationProtocolOpenAIImages:
@@ -83,6 +91,35 @@ func extractContentModerationInputCore(protocol string, body []byte, filterRemin
 		out.Normalize()
 	}
 	return out
+}
+
+// Only the server-owned recovered-context provenance enables this traversal.
+// Read supported plaintext and images without interpreting opaque fields or
+// changing the request sent to the provider. Ordinary requests retain their
+// current-user boundary.
+func (collector moderationTextCollector) collectRecoveredResponsesValue(value gjson.Result, parts *[]string, images *[]string) {
+	if value.IsArray() {
+		value.ForEach(func(_, item gjson.Result) bool {
+			collector.collectRecoveredResponsesValue(item, parts, images)
+			return true
+		})
+		return
+	}
+	if value.IsObject() {
+		switch value.Get("type").String() {
+		case "function_call_output", "custom_tool_call_output":
+			collector.collectRecoveredResponsesValue(value.Get("output"), parts, images)
+			return
+		case "output_text", "summary_text":
+			collector.addModerationText(parts, value.Get("text").String())
+			return
+		}
+		if content := value.Get("content"); content.Exists() {
+			collector.collectRecoveredResponsesValue(content, parts, images)
+			return
+		}
+	}
+	collector.collectContentValue(value, parts, images)
 }
 
 // collectSystemOneInput moderates every client-controlled text of a System One
@@ -291,59 +328,64 @@ func (collector moderationTextCollector) collectLastResponsesInput(input gjson.R
 	case input.Type == gjson.String:
 		collector.addModerationText(parts, input.String())
 	case input.IsArray():
-		last, ok := lastJSONArrayElement(input)
-		if !ok {
+		array := input.Array()
+		if len(array) == 0 {
 			return
 		}
-		collector.collectSingleResponsesItem(last, parts, images)
+		// Agent turns commonly end in a tool result or an assistant item.
+		// Keep the latest readable user input and the tool outputs that follow
+		// it, rather than treating a non-user tail as an empty request. Delta
+		// requests may contain only tool outputs, which still need auditing.
+		start := 0
+		for i := len(array) - 1; i >= 0; i-- {
+			if collector.isResponsesUserTextItem(array[i]) {
+				start = i
+				break
+			}
+		}
+		for _, item := range array[start:] {
+			collector.collectResponsesAuditItem(item, parts, images)
+		}
 	case input.IsObject():
-		collector.collectSingleResponsesItem(input, parts, images)
+		collector.collectResponsesAuditItem(input, parts, images)
 	}
 }
 
-func (collector moderationTextCollector) collectSingleResponsesItem(item gjson.Result, parts *[]string, images *[]string) {
-	role := strings.ToLower(strings.TrimSpace(item.Get("role").String()))
-	if role != "" && role != "user" {
+func (collector moderationTextCollector) collectResponsesAuditItem(item gjson.Result, parts *[]string, images *[]string) {
+	switch item.Get("type").String() {
+	case "function_call_output", "custom_tool_call_output":
+		collector.collectContentValue(item.Get("output"), parts, images)
 		return
 	}
-	var candidate []string
-	var candidateKeywords []string
-	var candidateImages []string
-	sub := moderationTextCollector{filterReminders: collector.filterReminders}
-	if collector.keywordParts != nil {
-		sub.keywordParts = &candidateKeywords
+	if collector.isResponsesUserTextItem(item) {
+		collector.collectContentValue(item.Get("content"), parts, images)
+		if item.Get("type").String() == "input_text" || item.Get("text").Exists() {
+			collector.collectContentValue(item, parts, images)
+		}
 	}
-	var candidateImagesPtr *[]string
-	if images != nil {
-		candidateImagesPtr = &candidateImages
+}
+
+func (collector moderationTextCollector) isResponsesUserTextItem(item gjson.Result) bool {
+	role := strings.ToLower(strings.TrimSpace(item.Get("role").String()))
+	if role == "user" {
+		return collector.responseItemHasModerationText(item)
 	}
-	sub.collectContentValue(item.Get("content"), &candidate, candidateImagesPtr)
+	if role != "" {
+		return false
+	}
+	return collector.responseItemHasModerationText(item)
+}
+
+func (collector moderationTextCollector) responseItemHasModerationText(item gjson.Result) bool {
+	collector.keywordParts = nil
+	collector.filterReminders = false
+	var parts []string
+	var images []string
+	collector.collectContentValue(item.Get("content"), &parts, &images)
 	if item.Get("type").String() == "input_text" || item.Get("text").Exists() {
-		sub.collectContentValue(item, &candidate, candidateImagesPtr)
+		collector.collectContentValue(item, &parts, &images)
 	}
-	hasRawText := normalizeContentModerationText(strings.Join(candidate, "\n")) != "" ||
-		(len(candidateKeywords) > 0 && normalizeContentModerationText(strings.Join(candidateKeywords, "\n")) != "")
-	if !hasRawText && len(candidateImages) == 0 {
-		if collector.filterReminders && collector.keywordParts == nil {
-			rawCheck := moderationTextCollector{}
-			var rawParts []string
-			rawCheck.collectContentValue(item.Get("content"), &rawParts, nil)
-			if item.Get("type").String() == "input_text" || item.Get("text").Exists() {
-				rawCheck.collectContentValue(item, &rawParts, nil)
-			}
-			hasRawText = normalizeContentModerationText(strings.Join(rawParts, "\n")) != ""
-		}
-		if !hasRawText {
-			return
-		}
-	}
-	*parts = append(*parts, candidate...)
-	if collector.keywordParts != nil && len(candidateKeywords) > 0 {
-		*collector.keywordParts = append(*collector.keywordParts, candidateKeywords...)
-	}
-	if images != nil && len(candidateImages) > 0 {
-		*images = append(*images, candidateImages...)
-	}
+	return normalizeContentModerationText(strings.Join(parts, "\n")) != "" || len(images) > 0
 }
 
 func (collector moderationTextCollector) collectLastGeminiContent(contents gjson.Result, parts *[]string, images *[]string) {

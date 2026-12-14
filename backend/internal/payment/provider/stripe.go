@@ -38,6 +38,9 @@ func NewStripe(instanceID string, config map[string]string) (*Stripe, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stripe config currency: %w", err)
 	}
+	if currency == "USDT" {
+		return nil, fmt.Errorf("USDT is only supported by the Binance UID provider")
+	}
 	cfg["currency"] = currency
 	return &Stripe{
 		instanceID: instanceID,
@@ -102,7 +105,10 @@ func (s *Stripe) CreatePayment(ctx context.Context, req payment.CreatePaymentReq
 	}
 
 	// Collect all Stripe payment_method_types from the instance's configured sub-methods
-	methods := resolveStripeMethodTypes(req.InstanceSubMethods)
+	methods, err := resolveStripeOrderMethodTypes(req)
+	if err != nil {
+		return nil, err
+	}
 
 	pmTypes := make([]*string, len(methods))
 	for i, m := range methods {
@@ -322,6 +328,18 @@ func resolveStripeMethodTypes(instanceSubMethods string) []string {
 		return []string{"card"}
 	}
 	return methods
+}
+
+func resolveStripeOrderMethodTypes(req payment.CreatePaymentRequest) ([]string, error) {
+	methods := resolveStripeMethodTypes(req.InstanceSubMethods)
+	if req.PaymentSubtype == "" {
+		return methods, nil
+	}
+	selected, ok := stripePaymentMethodTypes[req.PaymentSubtype]
+	if !ok || len(selected) != 1 || !payment.StripeInstanceSupportsSubtype(req.InstanceSubMethods, req.PaymentSubtype) {
+		return nil, fmt.Errorf("stripe payment subtype is not supported by the selected instance")
+	}
+	return selected, nil
 }
 
 // hasStripeMethod checks if the given Stripe method list contains the target method.

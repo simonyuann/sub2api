@@ -21,6 +21,7 @@ type toolOutputMediaByCallID map[string][]ChatContentPart
 // ResponsesToChatCompletionsRequestWithOptions. All fields are optional; a nil
 // *ResponsesToChatOptions behaves exactly like ResponsesToChatCompletionsRequest.
 type ResponsesToChatOptions struct {
+	PreserveFileIDs bool
 	// ReasoningContentByID looks up the cached reasoning text for a reasoning
 	// item id. Codex histories may carry reasoning items with no plaintext
 	// summary (empty summary + opaque encrypted_content, e.g. after remote
@@ -53,15 +54,16 @@ func ResponsesToChatCompletionsRequestWithOptions(req *ResponsesRequest, opts *R
 	}
 
 	out := &ChatCompletionsRequest{
-		Model:               req.Model,
-		Messages:            messages,
-		MaxCompletionTokens: req.MaxOutputTokens,
-		Temperature:         req.Temperature,
-		TopP:                req.TopP,
-		Stream:              req.Stream,
-		ServiceTier:         req.ServiceTier,
-		ParallelToolCalls:   req.ParallelToolCalls,
-		Stop:                req.Stop,
+		Model:                 req.Model,
+		Messages:              messages,
+		MaxCompletionTokens:   req.MaxOutputTokens,
+		Temperature:           req.Temperature,
+		TopP:                  req.TopP,
+		Stream:                req.Stream,
+		ServiceTier:           req.ServiceTier,
+		ParallelToolCalls:     req.ParallelToolCalls,
+		Stop:                  req.Stop,
+		DeepSeekRequestFields: req.objects(),
 	}
 	if req.Reasoning != nil {
 		out.ReasoningEffort = req.Reasoning.Effort
@@ -208,11 +210,13 @@ func FunctionToolNames(tools []ResponsesTool) map[string]bool {
 type NamespacedToolName struct {
 	Namespace string
 	Name      string
+	// Custom preserves a namespace child's Responses tool type across the Chat bridge.
+	Custom bool
 }
 
 // NamespaceToolNames 收集 Responses 请求中 namespace 子工具的摊平名 →（namespace,
 // 子工具名）映射。chat 桥回程时需据此把模型对摊平工具的调用还原为带 namespace 字段
-// 的 function_call 项：codex 按 namespace+name 路由，平铺名会被判为 unsupported
+// 的 function_call 或 custom_tool_call 项：codex 按 namespace+name 路由，平铺名会被判为 unsupported
 // call；摊平名超长时带截断哈希（见 flattenNamespaceToolName），无法按字符串切分还原。
 // 摊平名撞名的请求已在转换阶段被显式拒绝（见 namespaceChildrenToChatTools），
 // 此处映射不存在歧义。
@@ -227,7 +231,7 @@ func NamespaceToolNames(tools []ResponsesTool) map[string]NamespacedToolName {
 			children = tool.Children
 		}
 		for _, child := range children {
-			if child.Type != "function" || child.Name == "" {
+			if (child.Type != "function" && child.Type != "custom") || child.Name == "" {
 				continue
 			}
 			if out == nil {
@@ -236,10 +240,34 @@ func NamespaceToolNames(tools []ResponsesTool) map[string]NamespacedToolName {
 			out[flattenNamespaceToolName(tool.Name, child.Name)] = NamespacedToolName{
 				Namespace: tool.Name,
 				Name:      child.Name,
+				Custom:    child.Type == "custom",
 			}
 		}
 	}
 	return out
+}
+
+// namespaceChildByBareName resolves a chat tool call name that omits the
+// flattened namespace prefix (for example "exec" instead of "functions__exec")
+// back to the unique namespace child it names. Chat models often imitate the
+// bare child name they saw in earlier history rather than the declared flattened
+// name, so the return path must tolerate the bare form. An ambiguous bare name
+// (two namespace children sharing it) resolves to false so the call stays a
+// plain function call rather than being mis-routed.
+func namespaceChildByBareName(name string, namespaceTools map[string]NamespacedToolName) (NamespacedToolName, bool) {
+	var match NamespacedToolName
+	found := false
+	for _, ns := range namespaceTools {
+		if ns.Name != name {
+			continue
+		}
+		if found {
+			return NamespacedToolName{}, false
+		}
+		match = ns
+		found = true
+	}
+	return match, found
 }
 
 // customToolCallName restores both the exact downgraded custom-tool name and
@@ -254,8 +282,13 @@ func customToolCallName(name string, customTools, functionTools map[string]bool,
 	if customTools[name] {
 		return name, true
 	}
-	if _, ok := namespaceTools[name]; ok {
-		return "", false
+	if namespaced, ok := namespaceTools[name]; ok {
+		return namespaced.Name, namespaced.Custom
+	}
+	// 裸名回退：模型照搬历史里的裸子工具名（如 exec）调用时，仍应还原为带
+	// namespace 的 custom_tool_call / function_call。
+	if namespaced, ok := namespaceChildByBareName(name, namespaceTools); ok {
+		return namespaced.Name, namespaced.Custom
 	}
 	match := ""
 	for customName := range customTools {
@@ -530,11 +563,19 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			// 的 {"input": ...} 参数，与请求方向的工具降级（customToolInputSchema）
 			// 保持一致，模型才能把历史与当前工具定义对上。
 			arguments, _ := json.Marshal(map[string]string{"input": rawString(item["input"])})
+			name := rawString(item["name"])
+			// 与上面 function_call 同理：namespace 子工具的 custom 调用在历史里带
+			// namespace 字段，必须摊平成请求方向声明的名字。漏了这一步时历史里只有
+			// 裸名（如 exec），模型会照裸名调用，回程在 namespaceTools 里查不到摊平名，
+			// 只能降级成 function_call，Codex 按 namespace+name 路由即判 unsupported call。
+			if ns := rawString(item["namespace"]); ns != "" {
+				name = flattenNamespaceToolName(ns, name)
+			}
 			toolCall := ChatToolCall{
 				ID:   rawString(item["call_id"]),
 				Type: "function",
 				Function: ChatFunctionCall{
-					Name:      rawString(item["name"]),
+					Name:      name,
 					Arguments: string(arguments),
 				},
 			}
@@ -549,10 +590,14 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 				outputRaw = bytesTrimSpace(item["tools"])
 			}
 			callID := rawString(item["call_id"])
-			if callID == "" && invalidEmptyFunctionCallOutputs > 0 {
+			if callID == "" && invalidEmptyFunctionCallOutputs > 0 &&
+				len(item["name"]) == 0 && len(item["namespace"]) == 0 {
 				invalidEmptyFunctionCallOutputs--
 				pendingReasoning = ""
 				continue
+			}
+			if itemType == "function_call_output" && strings.TrimSpace(callID) == "" {
+				return nil, nil, fmt.Errorf("standalone function_call_output requires native Responses and cannot be represented by Chat Completions")
 			}
 			if _, skipped := invalidFunctionCallIDs[callID]; skipped {
 				pendingReasoning = ""
@@ -560,10 +605,14 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			}
 			delete(mediaByCallID, callID)
 
-			outputText, media, rewritten := extractToolOutputMedia(outputRaw)
+			preserveFiles := opts != nil && opts.PreserveFileIDs
+			outputRaw = prepareChatToolOutputParts(outputRaw, preserveFiles)
+			outputText, media, rewritten := extractToolOutputMedia(outputRaw, toolOutputMediaOptions{preserveFiles: preserveFiles, chat: true})
 			if rewritten {
 				if callID != "" {
-					mediaByCallID[callID] = media
+					for _, part := range media {
+						mediaByCallID[callID] = append(mediaByCallID[callID], responsesMediaToChatPart(part))
+					}
 				}
 			} else {
 				outputText = rawString(outputRaw)
@@ -601,8 +650,12 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			pendingReasoning = ""
 			lastTurnReasoning = ""
 			continue
-		case "input_image":
-			content, err := chatContentFromSingleResponsesPart(itemType, item)
+		case "input_file", "input_image":
+			preserveFiles := opts != nil && opts.PreserveFileIDs
+			if itemType == "input_file" && (!preserveFiles || rawString(item["file_id"]) == "") {
+				continue
+			}
+			content, err := chatContentFromSingleResponsesPart(itemType, item, preserveFiles)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -629,7 +682,7 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 				content, _ = json.Marshal(text)
 			}
 		}
-		chatContent, err := responsesContentToChatContent(content, role)
+		chatContent, err := responsesContentToChatContent(content, role, opts != nil && opts.PreserveFileIDs)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -656,6 +709,57 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 	}
 
 	return messages, mediaByCallID, nil
+}
+
+// Remove unsupported attachments before the Chat media adapter lifts file IDs
+// and image URLs. Tool results with only text left use the legacy string form.
+func prepareChatToolOutputParts(raw json.RawMessage, preserveFiles bool) json.RawMessage {
+	if len(raw) == 0 || raw[0] != '[' {
+		return raw
+	}
+	value, _ := decodeToolOutputJSON(raw)
+	parts, _ := value.([]any)
+	if len(parts) == 0 {
+		return raw
+	}
+	var text strings.Builder
+	kept := parts[:0]
+	textOnly := true
+	aliasedFile := false
+	for _, item := range parts {
+		part, _ := item.(map[string]any)
+		kind := stringValue(part["type"])
+		switch kind {
+		case "input_text", "output_text", "text":
+			_, _ = text.WriteString(stringValue(part["text"]))
+			kept = append(kept, item)
+			continue
+		case "input_file", "file":
+			if !preserveFiles || stringValue(part["file_id"]) == "" {
+				continue
+			}
+			if kind == "file" {
+				part["type"] = "input_file"
+				aliasedFile = true
+			}
+		case "input_image", "image_url":
+			_, hasURL := recognizedToolOutputImageURL(part)
+			hasFileID := preserveFiles && kind == "input_image" && stringValue(part["file_id"]) != ""
+			if !hasURL && !hasFileID {
+				continue
+			}
+		}
+		textOnly = false
+		kept = append(kept, item)
+	}
+	if textOnly && (!preserveFiles || len(kept) < len(parts)) {
+		return rawJSONString(nonEmpty(text.String(), emptyToolResultOutput))
+	}
+	if len(kept) == len(parts) && !aliasedFile {
+		return raw
+	}
+	encoded, _ := json.Marshal(kept)
+	return encoded
 }
 
 // appendAssistantMessage merges consecutive assistant items into one message.
@@ -718,10 +822,14 @@ func AgentMessageText(raw json.RawMessage) string {
 	return b.String()
 }
 
-// extractToolOutputMedia rewrites only recognized image nodes. Media-free
-// outputs return rewritten=false so the caller can preserve their original
-// bytes and prompt-cache prefix.
-func extractToolOutputMedia(outputRaw json.RawMessage) (string, []ChatContentPart, bool) {
+type toolOutputMediaOptions struct {
+	preserveFiles bool // Only direct parts of a structured output array have validated file IDs.
+	chat          bool // Chat tool text cannot represent file attachments.
+}
+
+// Preserve the original bytes and prompt-cache prefix when no recognized
+// attachment needs to be lifted or removed for this target.
+func extractToolOutputMedia(outputRaw json.RawMessage, opts toolOutputMediaOptions) (string, []ResponsesContentPart, bool) {
 	outputRaw = bytesTrimSpace(outputRaw)
 	if len(outputRaw) == 0 || string(outputRaw) == "null" {
 		return "", nil, false
@@ -730,29 +838,27 @@ func extractToolOutputMedia(outputRaw json.RawMessage) (string, []ChatContentPar
 	var outputString string
 	if err := json.Unmarshal(outputRaw, &outputString); err == nil {
 		if isToolOutputImageDataURL(outputString) {
-			return toolOutputMediaMarker, []ChatContentPart{toolOutputImagePart(outputString)}, true
+			return toolOutputMediaMarker, []ResponsesContentPart{{Type: "input_image", ImageURL: outputString}}, true
 		}
 
 		nested, ok := decodeToolOutputJSON([]byte(outputString))
 		if !ok {
 			return "", nil, false
 		}
-		rewritten, media, changed := rewriteToolOutputMediaValue(nested)
-		if !changed {
-			return "", nil, false
-		}
-		encoded, err := json.Marshal(rewritten)
-		if err != nil {
-			return "", nil, false
-		}
-		return string(encoded), media, true
+		opts.preserveFiles = false
+		return encodeToolOutputMedia(nested, opts)
 	}
 
 	value, ok := decodeToolOutputJSON(outputRaw)
 	if !ok {
 		return "", nil, false
 	}
-	rewritten, media, changed := rewriteToolOutputMediaValue(value)
+	opts.preserveFiles = opts.preserveFiles && outputRaw[0] == '['
+	return encodeToolOutputMedia(value, opts)
+}
+
+func encodeToolOutputMedia(value any, opts toolOutputMediaOptions) (string, []ResponsesContentPart, bool) {
+	rewritten, media, changed := rewriteToolOutputMediaValue(value, opts)
 	if !changed {
 		return "", nil, false
 	}
@@ -776,34 +882,49 @@ func decodeToolOutputJSON(raw []byte) (any, bool) {
 	return value, true
 }
 
-func rewriteToolOutputMediaValue(value any) (any, []ChatContentPart, bool) {
+func rewriteToolOutputMediaValue(value any, opts toolOutputMediaOptions) (any, []ResponsesContentPart, bool) {
 	switch typed := value.(type) {
 	case []any:
-		var media []ChatContentPart
+		var media []ResponsesContentPart
 		changed := false
-		for i, item := range typed {
-			rewritten, itemMedia, itemChanged := rewriteToolOutputMediaValue(item)
-			if !itemChanged {
-				continue
+		kept := typed[:0]
+		for _, item := range typed {
+			partOpts := opts
+			if _, nested := item.([]any); nested {
+				partOpts.preserveFiles = false
 			}
-			typed[i] = rewritten
+			rewritten, itemMedia, itemChanged := rewriteToolOutputMediaValue(item, partOpts)
+			if rewritten != nil || !itemChanged {
+				kept = append(kept, rewritten)
+			}
 			media = append(media, itemMedia...)
-			changed = true
+			changed = changed || itemChanged
 		}
-		return typed, media, changed
+		return kept, media, changed
 	case map[string]any:
+		partType, _ := typed["type"].(string)
+		if id, ok := typed["file_id"].(string); opts.preserveFiles && ok && id != "" && (partType == "input_file" || partType == "input_image") {
+			return map[string]any{"type": "input_text", "text": "[File attachment]"}, []ResponsesContentPart{{Type: partType, FileID: id}}, true
+		}
+		if opts.chat && (partType == "input_file" || partType == "file") {
+			return nil, nil, true
+		}
 		if imageURL, ok := recognizedToolOutputImageURL(typed); ok {
 			return map[string]any{
 				"type": "input_text",
 				"text": toolOutputMediaMarker,
-			}, []ChatContentPart{toolOutputImagePart(imageURL)}, true
+			}, []ResponsesContentPart{{Type: "input_image", ImageURL: imageURL}}, true
+		}
+		if opts.chat && (partType == "input_image" || partType == "image_url") {
+			return nil, nil, true
 		}
 
 		content, ok := typed["content"]
 		if !ok {
 			return typed, nil, false
 		}
-		rewritten, media, changed := rewriteToolOutputMediaValue(content)
+		opts.preserveFiles = false
+		rewritten, media, changed := rewriteToolOutputMediaValue(content, opts)
 		if !changed {
 			return typed, nil, false
 		}
@@ -843,13 +964,6 @@ func isToolOutputImageDataURL(value string) bool {
 	}
 	payloadIndex := len(prefix) + separatorIndex + len(separator)
 	return payloadIndex < len(value)
-}
-
-func toolOutputImagePart(imageURL string) ChatContentPart {
-	return ChatContentPart{
-		Type:     "image_url",
-		ImageURL: &ChatImageURL{URL: imageURL},
-	}
 }
 
 // appendAssistantToolCall merges a tool call into the chat message list.
@@ -1035,7 +1149,7 @@ func chatCompletionsBridgeRole(role string) string {
 	return role
 }
 
-func responsesContentToChatContent(raw json.RawMessage, role string) (json.RawMessage, error) {
+func responsesContentToChatContent(raw json.RawMessage, role string, preserveFiles bool) (json.RawMessage, error) {
 	raw = bytesTrimSpace(raw)
 	if len(raw) == 0 || string(raw) == "null" {
 		empty, _ := json.Marshal("")
@@ -1049,18 +1163,18 @@ func responsesContentToChatContent(raw json.RawMessage, role string) (json.RawMe
 
 	var rawParts []json.RawMessage
 	if err := json.Unmarshal(raw, &rawParts); err == nil {
-		return responsesContentPartsToChatContent(rawParts, role)
+		return responsesContentPartsToChatContent(rawParts, role, preserveFiles)
 	}
 
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err == nil {
-		return chatContentFromSingleResponsesPart(rawString(obj["type"]), obj)
+		return chatContentFromSingleResponsesPart(rawString(obj["type"]), obj, preserveFiles)
 	}
 
 	return raw, nil
 }
 
-func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string) (json.RawMessage, error) {
+func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string, preserveFiles bool) (json.RawMessage, error) {
 	var textParts []string
 	var chatParts []ChatContentPart
 	hasNonText := false
@@ -1071,6 +1185,11 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 			continue
 		}
 		partType := rawString(part["type"])
+		if id := rawString(part["file_id"]); preserveFiles && id != "" && (partType == "input_file" || partType == "input_image") {
+			chatParts = append(chatParts, ChatContentPart{Type: "file", FileID: id})
+			hasNonText = true
+			continue
+		}
 		switch partType {
 		case "input_text", "output_text", "text", "":
 			text := rawString(part["text"])
@@ -1110,7 +1229,10 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 	return json.Marshal(chatParts)
 }
 
-func chatContentFromSingleResponsesPart(partType string, part map[string]json.RawMessage) (json.RawMessage, error) {
+func chatContentFromSingleResponsesPart(partType string, part map[string]json.RawMessage, preserveFiles bool) (json.RawMessage, error) {
+	if id := rawString(part["file_id"]); preserveFiles && id != "" && (partType == "input_file" || partType == "input_image") {
+		return json.Marshal([]ChatContentPart{{Type: "file", FileID: id}})
+	}
 	switch partType {
 	case "input_image", "image_url":
 		imageURL := rawString(part["image_url"])
@@ -1224,7 +1346,7 @@ func toolSearchProxyChatTool() ChatTool {
 	}
 }
 
-// namespaceChildrenToChatTools 将 namespace 工具的子 function 工具摊平为顶层
+// namespaceChildrenToChatTools 将 namespace 工具的 function/custom 子工具摊平为顶层
 // function 工具，名字加 "<namespace>__" 前缀。摊平名与顶层工具或其他 namespace
 // 撞名时返回错误（歧义不可消除，显式拒绝）；同一 (namespace, 子工具) 的重复声明
 // 去重后不算冲突。
@@ -1238,11 +1360,11 @@ func namespaceChildrenToChatTools(tool ResponsesTool, topLevel map[string]bool, 
 	}
 	var out []ChatTool
 	for _, child := range children {
-		if child.Type != "function" || child.Name == "" {
+		if (child.Type != "function" && child.Type != "custom") || child.Name == "" {
 			continue
 		}
 		flat := flattenNamespaceToolName(tool.Name, child.Name)
-		entry := NamespacedToolName{Namespace: tool.Name, Name: child.Name}
+		entry := NamespacedToolName{Namespace: tool.Name, Name: child.Name, Custom: child.Type == "custom"}
 		if topLevel[flat] {
 			return nil, fmt.Errorf("namespace tool %q/%q flattens to %q which conflicts with a top-level tool of the same name; this upstream cannot disambiguate them, rename one of the tools", tool.Name, child.Name, flat)
 		}
@@ -1253,12 +1375,16 @@ func namespaceChildrenToChatTools(tool ResponsesTool, topLevel map[string]bool, 
 			return nil, fmt.Errorf("namespace tools %q/%q and %q/%q both flatten to %q; this upstream cannot disambiguate them, rename one of the tools", prev.Namespace, prev.Name, tool.Name, child.Name, flat)
 		}
 		flatOwner[flat] = entry
+		parameters := child.Parameters
+		if child.Type == "custom" {
+			parameters = json.RawMessage(customToolInputSchema)
+		}
 		out = append(out, ChatTool{
 			Type: "function",
 			Function: &ChatFunction{
 				Name:        flat,
 				Description: child.Description,
-				Parameters:  child.Parameters,
+				Parameters:  parameters,
 				Strict:      child.Strict,
 			},
 		})
@@ -1372,7 +1498,7 @@ func extractCustomToolCallInput(arguments string) string {
 // 的名字集合（见 CustomToolNames），命中的调用会还原为 custom_tool_call 项；
 // toolSearch 表示客户端声明了 tool_search 工具（见 HasToolSearchTool），代理工具
 // 的调用会还原为 tool_search_call 项；namespaceTools 是 namespace 子工具的摊平名
-// 映射（见 NamespaceToolNames），命中的调用还原为带 namespace 字段的 function_call 项。
+// 映射（见 NamespaceToolNames），命中的调用还原为带 namespace 字段的原始工具类型。
 func ChatCompletionsResponseToResponses(resp *ChatCompletionsResponse, model string, customTools, functionTools map[string]bool, toolSearch bool, namespaceTools map[string]NamespacedToolName) *ResponsesResponse {
 	id := ""
 	if resp != nil {
@@ -1415,6 +1541,11 @@ func ChatCompletionsResponseToResponses(resp *ChatCompletionsResponse, model str
 			out.Status = "incomplete"
 			out.IncompleteDetails = &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
 		}
+		if strings.TrimSpace(choice.Message.reasoningText()) != "" && strings.TrimSpace(chatMessageContentText(choice.Message.Content)) == "" && len(choice.Message.ToolCalls) == 0 {
+			out.Status = "failed"
+			out.IncompleteDetails = nil
+			out.Error = chatReasoningOnlyError()
+		}
 	}
 	if len(out.Output) == 0 {
 		out.Output = []ResponsesOutput{emptyResponsesMessageOutput()}
@@ -1447,9 +1578,6 @@ func chatMessageToResponsesOutput(message ChatMessage, customTools, functionTool
 	}
 
 	text := chatMessageContentText(message.Content)
-	if text == "" && strings.TrimSpace(reasoning) != "" && len(message.ToolCalls) == 0 {
-		text = reasoning
-	}
 	if text != "" || len(message.ToolCalls) == 0 {
 		outputs = append(outputs, ResponsesOutput{
 			Type: "message",
@@ -1469,13 +1597,20 @@ func chatMessageToResponsesOutput(message ChatMessage, customTools, functionTool
 			arguments = "{}"
 		}
 		if customName, ok := customToolCallName(toolCall.Function.Name, customTools, functionTools, namespaceTools); ok {
+			namespace := ""
+			if namespaced, exists := namespaceTools[toolCall.Function.Name]; exists && namespaced.Custom {
+				customName, namespace = namespaced.Name, namespaced.Namespace
+			} else if namespaced, ok := namespaceChildByBareName(toolCall.Function.Name, namespaceTools); ok && namespaced.Custom {
+				customName, namespace = namespaced.Name, namespaced.Namespace
+			}
 			outputs = append(outputs, ResponsesOutput{
-				Type:   "custom_tool_call",
-				ID:     generateItemID(),
-				CallID: toolCall.ID,
-				Name:   customName,
-				Input:  extractCustomToolCallInput(arguments),
-				Status: "completed",
+				Type:      "custom_tool_call",
+				ID:        generateItemID(),
+				CallID:    toolCall.ID,
+				Name:      customName,
+				Namespace: namespace,
+				Input:     extractCustomToolCallInput(arguments),
+				Status:    "completed",
 			})
 			continue
 		}
@@ -1497,6 +1632,18 @@ func chatMessageToResponsesOutput(message ChatMessage, customTools, functionTool
 			continue
 		}
 		if ns, ok := namespaceTools[toolCall.Function.Name]; ok {
+			outputs = append(outputs, ResponsesOutput{
+				Type:      "function_call",
+				ID:        generateItemID(),
+				CallID:    toolCall.ID,
+				Name:      ns.Name,
+				Namespace: ns.Namespace,
+				Arguments: arguments,
+				Status:    "completed",
+			})
+			continue
+		}
+		if ns, ok := namespaceChildByBareName(toolCall.Function.Name, namespaceTools); ok {
 			outputs = append(outputs, ResponsesOutput{
 				Type:      "function_call",
 				ID:        generateItemID(),
@@ -1583,6 +1730,14 @@ func ChatUsageToResponsesUsage(usage *ChatUsage) *ResponsesUsage {
 	if out.TotalTokens == 0 {
 		out.TotalTokens = out.InputTokens + out.OutputTokens
 	}
+	if details := usage.CompletionTokensDetails; details != nil {
+		out.OutputTokensDetails = &ResponsesOutputTokensDetails{
+			ReasoningTokens:          details.ReasoningTokens,
+			AudioTokens:              details.AudioTokens,
+			AcceptedPredictionTokens: details.AcceptedPredictionTokens,
+			RejectedPredictionTokens: details.RejectedPredictionTokens,
+		}
+	}
 	if usage.PromptTokensDetails != nil && (usage.PromptTokensDetails.CachedTokens > 0 ||
 		usage.PromptTokensDetails.CacheCreationTokens > 0 || usage.PromptTokensDetails.CacheWriteTokens > 0) {
 		out.InputTokensDetails = &ResponsesInputTokensDetails{
@@ -1632,10 +1787,9 @@ type ChatCompletionsToResponsesStreamState struct {
 	Reasoning strings.Builder
 
 	// Tool-call lifecycle, keyed by the upstream tool_call index.
-	ToolCalls           map[int]*ChatToolCall
-	ToolItemIDs         map[int]string
-	ToolOutputIndex     map[int]int
-	toolArgumentBuffers map[int]*strings.Builder
+	ToolCalls       map[int]*ChatToolCall
+	ToolItemIDs     map[int]string
+	ToolOutputIndex map[int]int
 
 	// CustomTools 是客户端请求中 custom/freeform 工具的名字集合（见
 	// CustomToolNames）。命中的调用按 custom_tool_call 生命周期下发，codex 才能
@@ -1651,7 +1805,7 @@ type ChatCompletionsToResponsesStreamState struct {
 	ToolSearchDeclared bool
 
 	// NamespaceTools 是 namespace 子工具的摊平名 → 原始归属映射（见
-	// NamespaceToolNames）。命中的调用还原为带 namespace 字段的 function_call 项，
+	// NamespaceToolNames）。命中的调用还原为带 namespace 字段的原始工具类型，
 	// codex 按 namespace+name 路由。
 	NamespaceTools map[string]NamespacedToolName
 
@@ -1669,8 +1823,10 @@ type ChatCompletionsToResponsesStreamState struct {
 	// 尚未到达时延迟宣告，待名字可判定类型后再补发（见 announceChatToolItem）。
 	toolAnnounced map[int]bool
 
-	FinishReason string
-	Usage        *ResponsesUsage
+	// UpstreamError terminates a malformed stream before any tool is completed.
+	UpstreamError *ResponsesError
+	FinishReason  string
+	Usage         *ResponsesUsage
 }
 
 // NewChatCompletionsToResponsesStreamState returns an initialized stream state.
@@ -1812,7 +1968,7 @@ func ChatCompletionsChunkToResponsesEvents(
 				// emitted delta and the stored value stay in sync. Some upstreams
 				// (e.g. GLM/Zhipu) pack id+name+arguments into the first tool_call
 				// chunk; without this reset the first chunk's arguments would be
-				// counted twice (once from this copy, once from the append below),
+				// counted twice (once from this copy, once from the += below),
 				// producing a doubled, invalid JSON like {"a":1}{"a":1}.
 				copyCall.Function.Arguments = ""
 				state.ToolCalls[idx] = &copyCall
@@ -1829,7 +1985,7 @@ func ChatCompletionsChunkToResponsesEvents(
 			}
 			events = append(events, announceChatToolItem(state, idx, stored, false)...)
 			if toolCall.Function.Arguments != "" {
-				stored.Function.Arguments = appendIndexedStreamString(&state.toolArgumentBuffers, idx, stored.Function.Arguments, toolCall.Function.Arguments)
+				stored.Function.Arguments += toolCall.Function.Arguments
 				// 未宣告（名字未到）时仅累积，宣告时统一补发；custom 调用的
 				// arguments 是包裹 input 的 JSON 片段，无法增量还原为自由文本
 				// 输入，缓冲整份 arguments 收尾时一次性下发（见 closeChatToolItems）；
@@ -1861,10 +2017,20 @@ func FinalizeChatCompletionsResponsesStream(state *ChatCompletionsToResponsesStr
 	var events []ResponsesStreamEvent
 	events = append(events, ensureChatToResponsesCreated(state)...)
 
+	if state.UpstreamError != nil {
+		state.CompletedSent = true
+		return append(events, chatToResponsesEvent(state, "response.failed", &ResponsesStreamEvent{
+			Response: &ResponsesResponse{
+				ID: state.ResponseID, Object: "response", CreatedAt: state.Created,
+				Model: state.Model, Status: "failed", ServiceTier: state.ServiceTier,
+				Output: []ResponsesOutput{}, Usage: state.Usage, Error: state.UpstreamError,
+			},
+		}))
+	}
+
 	// Close a reasoning item that never transitioned to content (reasoning-only
 	// or empty completion).
 	events = append(events, closeChatReasoningItem(state)...)
-	events = append(events, synthesizeChatReasoningFallbackMessage(state)...)
 
 	if state.MessageItemID != "" {
 		if state.TextPartOpen {
@@ -1910,9 +2076,16 @@ func FinalizeChatCompletionsResponsesStream(state *ChatCompletionsToResponsesStr
 		status = "incomplete"
 		incompleteDetails = &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
 	}
+	terminalType := eventType
+	var responseError *ResponsesError
+	if strings.TrimSpace(state.Reasoning.String()) != "" && strings.TrimSpace(state.Text.String()) == "" && len(state.ToolCalls) == 0 {
+		status, terminalType = "failed", "response.failed"
+		incompleteDetails = nil
+		responseError = chatReasoningOnlyError()
+	}
 
 	state.CompletedSent = true
-	events = append(events, chatToResponsesEvent(state, eventType, &ResponsesStreamEvent{
+	events = append(events, chatToResponsesEvent(state, terminalType, &ResponsesStreamEvent{
 		Response: &ResponsesResponse{
 			ID:                state.ResponseID,
 			Object:            "response",
@@ -1923,6 +2096,7 @@ func FinalizeChatCompletionsResponsesStream(state *ChatCompletionsToResponsesStr
 			Output:            state.chatOutput(),
 			Usage:             state.Usage,
 			IncompleteDetails: incompleteDetails,
+			Error:             responseError,
 		},
 	}))
 	return events
@@ -2004,31 +2178,8 @@ func closeChatReasoningItem(state *ChatCompletionsToResponsesStreamState) []Resp
 	}
 }
 
-func synthesizeChatReasoningFallbackMessage(state *ChatCompletionsToResponsesStreamState) []ResponsesStreamEvent {
-	if state == nil ||
-		state.MessageItemID != "" ||
-		state.Text.Len() > 0 ||
-		state.Reasoning.Len() == 0 ||
-		len(state.ToolCalls) > 0 {
-		return nil
-	}
-
-	text := state.Reasoning.String()
-	if strings.TrimSpace(text) == "" {
-		return nil
-	}
-
-	var events []ResponsesStreamEvent
-	events = append(events, ensureChatToResponsesMessageItem(state)...)
-	events = append(events, ensureChatToResponsesTextPart(state)...)
-	_, _ = state.Text.WriteString(text)
-	events = append(events, chatToResponsesEvent(state, "response.output_text.delta", &ResponsesStreamEvent{
-		OutputIndex:  state.MessageIndex,
-		ContentIndex: 0,
-		Delta:        text,
-		ItemID:       state.MessageItemID,
-	}))
-	return events
+func chatReasoningOnlyError() *ResponsesError {
+	return &ResponsesError{Code: "upstream_reasoning_only", Message: "Upstream returned reasoning without an answer or tool call."}
 }
 
 func ensureChatToResponsesMessageItem(state *ChatCompletionsToResponsesStreamState) []ResponsesStreamEvent {
@@ -2095,7 +2246,10 @@ func announceChatToolItem(
 	if isCustom {
 		itemName = customName
 	}
-	if ns, ok := state.NamespaceTools[stored.Function.Name]; ok && !isCustom && !isToolSearch {
+	if ns, ok := state.NamespaceTools[stored.Function.Name]; ok && !isToolSearch {
+		state.toolNamespace[idx] = ns
+		itemName, itemNamespace = ns.Name, ns.Namespace
+	} else if ns, ok := namespaceChildByBareName(stored.Function.Name, state.NamespaceTools); ok && !isToolSearch {
 		state.toolNamespace[idx] = ns
 		itemName, itemNamespace = ns.Name, ns.Namespace
 	}
@@ -2152,6 +2306,10 @@ func closeChatToolItems(state *ChatCompletionsToResponsesStreamState) []Response
 			// custom 调用按 custom_tool_call 生命周期收尾：input 在此处一次性下发
 			// （流中不产出增量，见 ChatCompletionsChunkToResponsesEvents）。
 			input := extractCustomToolCallInput(arguments)
+			name, namespace := customNameForStreamTool(state, toolCall.Function.Name), ""
+			if ns, ok := state.toolNamespace[i]; ok {
+				name, namespace = ns.Name, ns.Namespace
+			}
 			if input != "" {
 				events = append(events, chatToResponsesEvent(state, "response.custom_tool_call_input.delta", &ResponsesStreamEvent{
 					OutputIndex: outputIndex,
@@ -2164,18 +2322,19 @@ func closeChatToolItems(state *ChatCompletionsToResponsesStreamState) []Response
 					OutputIndex: outputIndex,
 					ItemID:      itemID,
 					CallID:      toolCall.ID,
-					Name:        customNameForStreamTool(state, toolCall.Function.Name),
+					Name:        name,
 					Input:       input,
 				}),
 				chatToResponsesEvent(state, "response.output_item.done", &ResponsesStreamEvent{
 					OutputIndex: outputIndex,
 					Item: &ResponsesOutput{
-						Type:   "custom_tool_call",
-						ID:     itemID,
-						CallID: toolCall.ID,
-						Name:   customNameForStreamTool(state, toolCall.Function.Name),
-						Input:  input,
-						Status: "completed",
+						Type:      "custom_tool_call",
+						ID:        itemID,
+						CallID:    toolCall.ID,
+						Name:      name,
+						Namespace: namespace,
+						Input:     input,
+						Status:    "completed",
 					},
 				}),
 			)
@@ -2231,7 +2390,7 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 	if state.Reasoning.Len() > 0 {
 		outputs = append(outputs, ResponsesOutput{
 			Type: "reasoning",
-			ID:   generateItemID(),
+			ID:   state.ReasoningItemID,
 			Summary: []ResponsesSummary{{
 				Type: "summary_text",
 				Text: state.Reasoning.String(),
@@ -2260,13 +2419,18 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 			arguments = "{}"
 		}
 		if state.toolIsCustom[i] {
+			name, namespace := customNameForStreamTool(state, toolCall.Function.Name), ""
+			if ns, ok := state.toolNamespace[i]; ok {
+				name, namespace = ns.Name, ns.Namespace
+			}
 			outputs = append(outputs, ResponsesOutput{
-				Type:   "custom_tool_call",
-				ID:     generateItemID(),
-				CallID: toolCall.ID,
-				Name:   customNameForStreamTool(state, toolCall.Function.Name),
-				Input:  extractCustomToolCallInput(arguments),
-				Status: "completed",
+				Type:      "custom_tool_call",
+				ID:        generateItemID(),
+				CallID:    toolCall.ID,
+				Name:      name,
+				Namespace: namespace,
+				Input:     extractCustomToolCallInput(arguments),
+				Status:    "completed",
 			})
 			continue
 		}

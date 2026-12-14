@@ -18,7 +18,7 @@ export function formatScaled(
   value: number | null,
   scale: number,
   minFractionDigits = 0,
-  currency: 'CNY' | 'USD' = 'CNY'
+  currency: 'CNY' | 'USD' | '$' | '¥' = 'CNY'
 ): string {
   if (value == null || (currency === 'CNY' && usdCnyRate.value <= 0)) return '-'
   let s = Number((value * scale).toPrecision(10)).toString()
@@ -29,6 +29,7 @@ export function formatScaled(
       s = (dot === -1 ? `${s}.` : s) + '0'.repeat(minFractionDigits - digits)
     }
   }
+  if (currency === '$' || currency === '¥') return `${currency}${s}`
   if (currency === 'USD') return `$${s}`
   const cny = convertUsdToCny(Number(s))
   return `¥${Number(cny.toPrecision(10))}`

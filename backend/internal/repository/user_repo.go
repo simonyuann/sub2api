@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"entgo.io/ent/dialect"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/apikey"
 	"github.com/Wei-Shaw/sub2api/ent/authidentity"
@@ -20,6 +21,8 @@ import (
 	dbuser "github.com/Wei-Shaw/sub2api/ent/user"
 	"github.com/Wei-Shaw/sub2api/ent/userallowedgroup"
 	"github.com/Wei-Shaw/sub2api/ent/usersubscription"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/authguard"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -141,12 +144,37 @@ func (r *userRepository) create(ctx context.Context, userIn *service.User, guard
 		}
 	}
 
+	if key, enabled := authguard.RegistrationIP(txCtx); enabled {
+		if key == "" {
+			return service.ErrServiceUnavailable
+		}
+		// Atomic UPSERT serializes concurrent signups across instances. Using
+		// txClient also covers injected transaction clients without a Tx context.
+		result, err := txClient.ExecContext(txCtx, `
+INSERT INTO registration_ip_quotas (ip_hash, account_count) VALUES ($1, 1)
+ON CONFLICT (ip_hash) DO UPDATE
+SET account_count = registration_ip_quotas.account_count + 1
+WHERE registration_ip_quotas.account_count < 2`, key)
+		if err != nil {
+			return fmt.Errorf("claim registration IP quota: %w", err)
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			return service.ErrRegistrationIPLimit
+		}
+	}
+
+	userIn.SubsiteID = service.SubsiteIDFromContext(ctx)
 	created, err := txClient.User.Create().
 		SetEmail(userIn.Email).
 		SetUsername(userIn.Username).
 		SetNotes(userIn.Notes).
 		SetPasswordHash(userIn.PasswordHash).
 		SetRole(userIn.Role).
+		SetNillableSubsiteID(service.SubsiteIDFromContext(ctx)).
 		SetBalance(userIn.Balance).
 		SetConcurrency(userIn.Concurrency).
 		SetStatus(userIn.Status).
@@ -155,6 +183,7 @@ func (r *userRepository) create(ctx context.Context, userIn *service.User, guard
 		SetNillableLastActiveAt(userIn.LastActiveAt).
 		SetRpmLimit(userIn.RPMLimit).
 		SetRestrictPublicGroups(userIn.RestrictPublicGroups).
+		SetObserverGroupIds(userIn.ObserverGroupIDs).
 		Save(txCtx)
 	if err != nil {
 		return translatePersistenceError(err, nil, service.ErrEmailExists)
@@ -178,7 +207,7 @@ func (r *userRepository) create(ctx context.Context, userIn *service.User, guard
 }
 
 func (r *userRepository) GetByID(ctx context.Context, id int64) (*service.User, error) {
-	m, err := r.client.User.Query().Where(dbuser.IDEQ(id)).Only(ctx)
+	m, err := clientFromContext(ctx, r.client).User.Query().Where(dbuser.IDEQ(id)).Only(ctx)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrUserNotFound, nil)
 	}
@@ -248,23 +277,23 @@ func (r *userRepository) Update(ctx context.Context, userIn *service.User, field
 	}
 
 	// 使用 ent 事务包裹用户更新与 allowed_groups 同步，避免跨层事务不一致。
-	tx, err := r.client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
-		return err
-	}
-
+	var tx *dbent.Tx
 	var txClient *dbent.Client
 	txCtx := ctx
-	if err == nil {
-		defer func() { _ = tx.Rollback() }()
-		txClient = tx.Client()
-		txCtx = dbent.NewTxContext(ctx, tx)
+	if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
+		txClient = existingTx.Client()
 	} else {
-		// 已处于外部事务中（ErrTxStarted），复用当前事务 client 并由调用方负责提交/回滚。
-		if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
-			txClient = existingTx.Client()
-		} else {
+		var err error
+		tx, err = r.client.Tx(ctx)
+		switch {
+		case errors.Is(err, dbent.ErrTxStarted):
 			txClient = r.client
+		case err != nil:
+			return err
+		default:
+			defer func() { _ = tx.Rollback() }()
+			txClient = tx.Client()
+			txCtx = dbent.NewTxContext(ctx, tx)
 		}
 	}
 
@@ -287,7 +316,14 @@ func (r *userRepository) Update(ctx context.Context, userIn *service.User, field
 		}
 	}
 
-	existing, err := clientFromContext(txCtx, txClient).User.Get(txCtx, userIn.ID)
+	// Read transitions under the owner lock used by MCP creation/revocation.
+	// Otherwise a concurrent restore can make the revocation decision from an
+	// obsolete role/status snapshot. SQLite fixtures serialize their writes.
+	existingQuery := clientFromContext(txCtx, txClient).User.Query().Where(dbuser.IDEQ(userIn.ID))
+	if txClient.Driver().Dialect() == dialect.Postgres {
+		existingQuery = existingQuery.ForUpdate()
+	}
+	existing, err := existingQuery.Only(txCtx)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
 	}
@@ -317,6 +353,9 @@ func (r *userRepository) Update(ctx context.Context, userIn *service.User, field
 	}
 	if fields.Status {
 		updateOp = updateOp.SetStatus(userIn.Status)
+	}
+	if fields.ObserverGroupIDs {
+		updateOp = updateOp.SetObserverGroupIds(userIn.ObserverGroupIDs)
 	}
 	if fields.RestrictPublicGroups {
 		updateOp = updateOp.SetRestrictPublicGroups(userIn.RestrictPublicGroups)
@@ -459,6 +498,7 @@ func normalizeEmailAuthIdentitySubject(email string) string {
 	if strings.HasSuffix(normalized, service.LinuxDoConnectSyntheticEmailDomain) ||
 		strings.HasSuffix(normalized, service.OIDCConnectSyntheticEmailDomain) ||
 		strings.HasSuffix(normalized, service.WeChatConnectSyntheticEmailDomain) ||
+		strings.HasSuffix(normalized, service.QQConnectSyntheticEmailDomain) ||
 		strings.HasSuffix(normalized, service.DingTalkConnectSyntheticEmailDomain) {
 		return ""
 	}
@@ -497,6 +537,22 @@ func (r *userRepository) Delete(ctx context.Context, id int64) error {
 
 // deleteUser 在给定 client（可能是外部事务 client）上删除用户及其身份关联记录，自身不开启/提交事务。
 func (r *userRepository) deleteUser(ctx context.Context, exec *dbent.Client, id int64) error {
+	if exec.Driver().Dialect() == dialect.Postgres {
+		if err := lockPersonalWallet(ctx, exec, id); err != nil {
+			return err
+		}
+		rows, err := exec.QueryContext(ctx, "SELECT 1 FROM billing_balance_pending WHERE user_id=$1 AND event_count>0 LIMIT 1", id)
+		if err != nil {
+			return err
+		}
+		pending := rows.Next()
+		if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		if pending {
+			return infraerrors.Conflict("USER_PENDING_BILLING", "User has pending balance settlements. Retry after settlement.")
+		}
+	}
 	identityIDs, err := exec.AuthIdentity.Query().
 		Where(authidentity.UserIDEQ(id)).
 		IDs(ctx)
@@ -574,9 +630,13 @@ func (r *userRepository) ListWithFilters(ctx context.Context, params pagination.
 		// 注意：SoftDeleteMixin 的拦截器不会自动下沉到 HasAPIKeysWith 子查询，
 		// 必须显式加 apikey.DeletedAtIsNil()，否则已软删除的 key 会污染过滤结果。
 		q = q.Where(dbuser.HasAPIKeysWith(
-			apikey.GroupIDEQ(filters.APIKeyGroupID),
+			apiKeyInGroup(filters.APIKeyGroupID),
 			apikey.DeletedAtIsNil(),
 		))
+	}
+
+	if len(filters.UserIDs) > 0 {
+		q = q.Where(dbuser.IDIn(filters.UserIDs...))
 	}
 
 	// If attribute filters are specified, we need to filter by user IDs first
@@ -727,6 +787,20 @@ func userListOrder(params pagination.PaginationParams) []func(*entsql.Selector) 
 	return []func(*entsql.Selector){dbent.Desc(field), dbent.Desc(dbuser.FieldID)}
 }
 
+// The existing (user_id, created_at) index can stop after one entry per user.
+// MAX/GROUP BY across the batch instead scans each user's entire history.
+const userLatestUsageQuery = `
+	SELECT requested.user_id, latest.created_at AS last_used_at
+	FROM (SELECT DISTINCT unnest($1::bigint[]) AS user_id) AS requested
+	CROSS JOIN LATERAL (
+		SELECT created_at
+		FROM usage_logs
+		WHERE user_id = requested.user_id
+		ORDER BY created_at DESC
+		LIMIT 1
+	) AS latest
+`
+
 // Only known usage columns may select an aggregate; arbitrary sort keys retain
 // the existing ID fallback. "total" matches the displayed rolling 30-day cost.
 func parseUserUsageSort(key string) (platform, metric string, ok bool) {
@@ -791,26 +865,7 @@ func (r *userRepository) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs [
 		return nil, fmt.Errorf("sql executor is not configured")
 	}
 
-	// Resolve each user's latest usage timestamp with an index-backed LATERAL
-	// probe instead of aggregating every historical usage_logs row. With the
-	// idx_usage_logs_user_created(user_id, created_at) index, the inner
-	// ORDER BY created_at DESC LIMIT 1 is a single backward index scan per user,
-	// so the cost is O(page size * log n) rather than O(history size).
-	// The inner join keeps the previous semantics: users without usage rows are
-	// absent from the result map.
-	const query = `
-		SELECT u.user_id, latest.created_at
-		FROM unnest($1::bigint[]) AS u(user_id)
-		CROSS JOIN LATERAL (
-			SELECT created_at
-			FROM usage_logs
-			WHERE user_id = u.user_id
-			ORDER BY created_at DESC
-			LIMIT 1
-		) AS latest
-	`
-
-	rows, err := r.sql.QueryContext(ctx, query, pq.Array(userIDs))
+	rows, err := r.sql.QueryContext(ctx, userLatestUsageQuery, pq.Array(userIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -930,7 +985,11 @@ func (r *userRepository) UpdateBalance(ctx context.Context, id int64, amount flo
 func (r *userRepository) ApplyRedeemBalanceAdjustment(ctx context.Context, id int64, delta float64) error {
 	const updateSQL = `
 		UPDATE users
-		SET balance = GREATEST(balance + $1, 0), updated_at = NOW()
+		SET balance = CASE
+				WHEN $1 < 0 AND balance <= 0 THEN balance + $1
+				ELSE GREATEST(balance + $1, 0)
+			END,
+			updated_at = NOW()
 		WHERE id = $2 AND deleted_at IS NULL
 	`
 	client := clientFromContext(ctx, r.client)
@@ -977,47 +1036,82 @@ func (r *userRepository) DeductBalance(ctx context.Context, id int64, amount flo
 	return nil
 }
 
-// DeductAvailableBalance atomically deducts min(amount, max(balance, 0)).
-// Unlike DeductBalance, this refund-specific operation never increases an
-// existing deficit or permits a concurrent deduction to cause an overdraft.
-func (r *userRepository) DeductAvailableBalance(ctx context.Context, id int64, amount float64) (deducted float64, err error) {
-	if amount < 0 {
-		return 0, fmt.Errorf("deduction amount must be nonnegative")
-	}
-	const updateSQL = `
-		WITH target AS (
-			SELECT id, balance
-			FROM users
-			WHERE id = $2 AND deleted_at IS NULL
-			FOR UPDATE
-		), updated AS (
-			UPDATE users AS u
-			SET balance = target.balance - LEAST($1, GREATEST(target.balance, 0)), updated_at = NOW()
-			FROM target
-			WHERE u.id = target.id AND u.deleted_at IS NULL
-			RETURNING target.balance - u.balance AS deducted
-		)
-		SELECT deducted FROM updated
-	`
-	rows, err := clientFromContext(ctx, r.client).QueryContext(ctx, updateSQL, amount, id)
+// A separate locking statement is essential. A settlement can commit while
+// waiting for this lock, so read the balance and pending stripes afterwards.
+// FOR UPDATE also waits for producers' KEY SHARE without serializing producers.
+func lockPersonalWallet(ctx context.Context, client *dbent.Client, id int64) error {
+	_, err := client.User.Query().Where(dbuser.IDEQ(id)).ForUpdate().OnlyID(ctx)
+	return translatePersistenceError(err, service.ErrUserNotFound, nil)
+}
+
+func (r *userRepository) RefundableBalance(ctx context.Context, id int64) (float64, error) {
+	client := clientFromContext(ctx, r.client)
+	rows, err := client.QueryContext(ctx, `SELECT balance-(SELECT COALESCE(sum(amount_usd),0)
+        FROM billing_balance_pending WHERE user_id=$1) FROM users WHERE id=$1 AND deleted_at IS NULL`, id)
 	if err != nil {
 		return 0, err
 	}
-	defer func() {
-		if closeErr := rows.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
+	defer func() { _ = rows.Close() }()
 	if !rows.Next() {
-		if rowsErr := rows.Err(); rowsErr != nil {
-			return 0, rowsErr
+		if err = rows.Err(); err != nil {
+			return 0, err
 		}
 		return 0, service.ErrUserNotFound
 	}
-	if err := rows.Scan(&deducted); err != nil {
+	var balance float64
+	if err = rows.Scan(&balance); err != nil {
 		return 0, err
 	}
-	return deducted, rows.Err()
+	return balance, rows.Err()
+}
+
+// DeductAvailableBalance preserves partial deductions for forced refunds and
+// confirmations that already succeeded at the provider.
+func (r *userRepository) DeductAvailableBalance(ctx context.Context, id int64, amount float64) (float64, error) {
+	return r.DeductRefundBalance(ctx, id, amount, true)
+}
+
+func (r *userRepository) DeductRefundBalance(ctx context.Context, id int64, amount float64, allowPartial bool) (float64, error) {
+	if amount < 0 {
+		return 0, fmt.Errorf("deduction amount must be nonnegative")
+	}
+	client := clientFromContext(ctx, r.client)
+	var owned *dbent.Tx
+	if dbent.TxFromContext(ctx) == nil {
+		tx, err := client.Tx(ctx)
+		if err == nil {
+			owned = tx
+			defer func() { _ = tx.Rollback() }()
+			client = tx.Client()
+		} else if !errors.Is(err, dbent.ErrTxStarted) {
+			return 0, err
+		}
+	}
+	if err := lockPersonalWallet(ctx, client, id); err != nil {
+		return 0, err
+	}
+	rows, err := client.QueryContext(ctx, `WITH target AS (
+        SELECT id,balance, balance-(SELECT COALESCE(sum(amount_usd),0) FROM billing_balance_pending WHERE user_id=$2) AS available
+        FROM users WHERE id=$2 AND deleted_at IS NULL
+    ) UPDATE users u SET balance=t.balance-LEAST($1::numeric,GREATEST(t.available,0)),updated_at=now()
+        FROM target t WHERE t.id=u.id AND ($3::boolean OR t.available >= $1::numeric)
+        RETURNING t.balance-u.balance`, amount, id, allowPartial)
+	if err != nil {
+		return 0, err
+	}
+	var deducted float64
+	if rows.Next() {
+		err = rows.Scan(&deducted)
+	}
+	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+		return 0, err
+	}
+	if owned != nil {
+		if err = owned.Commit(); err != nil {
+			return 0, err
+		}
+	}
+	return deducted, nil
 }
 
 // AdjustBalance 原子地把 delta 累加到余额上，结果为负时整条语句不生效。
@@ -1532,7 +1626,7 @@ func (r *userRepository) loadAllowedGroups(ctx context.Context, userIDs []int64)
 		return out, nil
 	}
 
-	rows, err := r.client.UserAllowedGroup.Query().
+	rows, err := clientFromContext(ctx, r.client).UserAllowedGroup.Query().
 		Where(userallowedgroup.UserIDIn(userIDs...)).
 		All(ctx)
 	if err != nil {
@@ -1626,7 +1720,7 @@ func userSignupSourceOrDefault(signupSource string) string {
 	switch strings.TrimSpace(strings.ToLower(signupSource)) {
 	case "", "email":
 		return "email"
-	case "linuxdo", "wechat", "oidc", "dingtalk":
+	case "linuxdo", "wechat", "oidc", "dingtalk", "qq":
 		return strings.TrimSpace(strings.ToLower(signupSource))
 	default:
 		return "email"

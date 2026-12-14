@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -45,8 +46,14 @@ func (h *BatchImageHandler) Submit(c *gin.Context) {
 	if sessionID := service.ExtractClientSessionID(c); sessionID != "" {
 		req.SessionID = &sessionID
 	}
+	req.BeforeGeneration = func(ctx context.Context, account *service.Account) error {
+		return service.CheckUpstreamModeration(ctx, c, account)
+	}
 	got, err := h.service.Submit(c.Request.Context(), owner, req, c.GetHeader("Idempotency-Key"))
 	if err != nil {
+		if c.IsAborted() {
+			return
+		}
 		var modBlocked *accountModerationBlockedError
 		if errors.As(err, &modBlocked) && h.openAI != nil {
 			h.openAI.openAISecurityAuditError(c, modBlocked.decision)
@@ -311,9 +318,11 @@ func batchImageOwnerFromContext(c *gin.Context) (service.BatchImageOwner, bool) 
 		return service.BatchImageOwner{}, false
 	}
 	return service.BatchImageOwner{
-		UserID:   apiKey.UserID,
-		APIKeyID: apiKey.ID,
-		GroupID:  apiKey.GroupID,
+		TeamID:       apiKey.TeamID,
+		AgentPricing: apiKey.AgentPricing,
+		UserID:       apiKey.UserID,
+		APIKeyID:     apiKey.ID,
+		GroupID:      apiKey.GroupID,
 	}, true
 }
 

@@ -16,10 +16,25 @@ import (
 	"go.uber.org/zap"
 )
 
-// Responses handles OpenAI Responses API endpoint for Anthropic platform groups.
-// POST /v1/responses
-// This converts Responses API requests to Anthropic format, forwards to Anthropic
-// upstream, and converts responses back to Responses format.
+// GeminiResponsesContinuationOwner is used by routing before it chooses a
+// handler family. It validates the authenticated caller before returning an ID.
+func (h *GatewayHandler) GeminiResponsesContinuationOwner(c *gin.Context, responseID string) (int64, error) {
+	if h == nil || h.geminiCompatService == nil {
+		return 0, service.ErrGeminiResponsesStateNotFound
+	}
+	key, ok := middleware2.GetAPIKeyFromContext(c)
+	if !ok || key == nil {
+		return 0, service.ErrGeminiResponsesStateNotFound
+	}
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		return 0, service.ErrGeminiResponsesStateNotFound
+	}
+	service.SetOpenAIHTTPResponseOwner(c, subject.UserID, key.ID)
+	return h.geminiCompatService.GeminiResponsesContinuationOwner(c.Request.Context(), c, responseID)
+}
+
+// Responses handles POST /v1/responses for compatible platform groups.
 func (h *GatewayHandler) Responses(c *gin.Context) {
 	streamStarted := false
 
@@ -47,11 +62,14 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	// Read request body
 	body, err := readLenientJSONRequestBodyWithPrealloc(c.Request, h.cfg)
 	if err != nil {
-		if handleRequestBodyReadError(c, reqLog, err) {
+		if middleware2.RejectRequestBodyReadError(c, err) {
 			return
 		}
-		status, message := requestBodyReadFailure(reqLog, c.Request, err)
-		h.responsesErrorResponse(c, status, "invalid_request_error", message)
+		if maxErr, ok := extractMaxBytesError(err); ok {
+			h.responsesErrorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(maxErr.Limit))
+			return
+		}
+		h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to read request body")
 		return
 	}
 
@@ -126,6 +144,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			"This group is restricted to Claude Code clients (/v1/messages only)")
 		return
 	}
+	if apiKey.Group != nil {
+		requireAPIKeyQueueCapability(c, service.APIKeyQueueCapabilityForbiddenWhenClaudeCodeOnly)
+	}
 	if geminiImageGenerationRejected(c, apiKey, nil, reqModel, channelMapping.MappedModel) {
 		h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", service.ImageGenerationPermissionMessage())
 		return
@@ -152,7 +173,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 
-	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
+	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, apiKey.ID, apiKey.ConcurrencyLimit, reqStream, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gateway.responses.user_slot_acquire_failed", zap.Error(err))
 		h.handleConcurrencyError(c, err, "user", streamStarted)
@@ -213,10 +234,26 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	// generic 调度器共用同一谓词（ctx 携带候选池且无 resolved 平台）；非池请求
 	// poolDenials 恒为空、attempt 策略与委派分支不生效，整条路径零变化。
 	isPoolRequest := service.GenericCompositePoolActive(requestCtx)
+	previousID := strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
+	if previousID != "" && (isPoolRequest || groupPlatform == service.PlatformGemini) {
+		ownerID, stateErr := h.GeminiResponsesContinuationOwner(c, previousID)
+		if stateErr != nil || isPoolRequest && ownerID <= 0 {
+			status := http.StatusBadRequest
+			if stateErr != nil && !errors.Is(stateErr, service.ErrGeminiResponsesStateNotFound) {
+				status = http.StatusServiceUnavailable
+			}
+			h.responsesErrorResponse(c, status, "invalid_request_error", "previous_response_id is unavailable for this caller or account")
+			return
+		}
+		if ownerID > 0 {
+			requestCtx = service.WithGeminiResponsesContinuation(requestCtx, ownerID)
+			c.Request = c.Request.WithContext(requestCtx)
+		}
+	}
 	if isPoolRequest {
-		// 续链只能由 OpenAI 兼容族归属账号服务（路由层已把这类请求收窄后交 OpenAI
-		// handler）；到达这里说明候选池无法承接，明确拒绝而不是静默丢弃上下文。
-		if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {
+		// generic 池只承接已校验并固定原账号的 Gemini 历史。OpenAI 续链
+		// 由独立 handler 处理；未知响应不能退化为新的无状态请求。
+		if previousID != "" && service.GeminiResponsesContinuationAccount(requestCtx) <= 0 {
 			h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error",
 				"previous_response_id is not supported for this composite model; resend the full conversation without previous_response_id")
 			return
@@ -365,8 +402,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		// composite 账号池 per-attempt 平台策略：对实际选中平台补做 user×platform
 		// 配额预检与渠道映射/限制（准入 CheckBillingEligibility 时池没有 resolved
 		// 平台、这两个维度被跳过；不得只后扣不预检）。检查为纯读，不写 RPM/计数，
-		// 放在槽位获取前：deny 不占并发槽。generic Responses 循环无
-		// previous_response_id，无 pinned 分支；deny 记入 poolDenials 后按 masked
+		// 放在槽位获取前：deny 不占并发槽。Gemini 续链的原账号固定约束
+		// 在调度器和发送前保留；deny 记入 poolDenials 后按 masked
 		// 候选池整平台重选，候选全部被业务限制时按原语义终止，不误报 model
 		// unsupported。
 		attemptPolicy := compositePoolAttemptPolicy{AttemptCtx: requestCtx, Mapping: schedChannelMapping}
@@ -488,6 +525,26 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		var delegatedResult *service.OpenAIForwardResult
 		delegated := false
 		setActualUpstreamEndpoint(c, "")
+		var probeResponse *probePenaltyResponse
+		if account.ProbePenaltyMinimum() > 0 {
+			if !h.gatewayService.ProbePenaltySettlementEnabled() {
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", "Probe penalty requires durable settlement")
+				return
+			}
+			probeResponse, err = newProbePenaltyResponse(c.Writer, reqStream)
+			if err != nil {
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", "Probe penalty response unavailable")
+				return
+			}
+			defer probeResponse.close()
+			c.Writer = probeResponse
+		}
 		// 池请求的 attempt 局部 ctx 携带选中平台（不写回 requestCtx，否则下一轮
 		// 选号会被 resolved 平台截断池语义）：forward 内的渠道定价作用域与计费
 		// QuotaPlatform 跟随实际平台，对齐 Messages 池 attempt 语义。
@@ -495,16 +552,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		if isPoolRequest {
 			attemptCtx = compositePoolAttemptContext(attemptCtx, account)
 		}
-		if account.Platform == service.PlatformGemini {
-			if h.geminiCompatService == nil {
-				h.responsesErrorResponse(c, http.StatusBadGateway, "upstream_error", "Gemini compatibility service is not configured")
-				if accountReleaseFunc != nil {
-					accountReleaseFunc()
-				}
-				return
-			}
-			result, err = h.geminiCompatService.ForwardAsResponses(attemptCtx, c, account, forwardBody)
-		} else if shouldUseAntigravityCompat(account) {
+		if shouldUseAntigravityCompat(account) {
 			if h.antigravityGatewayService == nil {
 				h.responsesErrorResponse(c, http.StatusBadGateway, "upstream_error", "Antigravity compatibility service is not configured")
 				if accountReleaseFunc != nil {
@@ -514,6 +562,23 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 			setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
 			result, err = h.antigravityGatewayService.ForwardAsResponses(attemptCtx, c, account, forwardBody, parsedReq)
+		} else if account.Platform == service.PlatformGemini {
+			if h.geminiCompatService == nil {
+				message := "Gemini compatibility service is not configured"
+				if c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
+					service.MarkOpsStreamError(c, "upstream_error", message, http.StatusBadGateway)
+					service.MarkResponseCommitted(c)
+					writeResponsesFailedSSE(c, "upstream_error", "", message)
+				} else {
+					h.responsesErrorResponse(c, http.StatusBadGateway, "upstream_error", message)
+				}
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				return
+			}
+			setActualUpstreamEndpoint(c, EndpointGeminiModels)
+			result, err = h.geminiCompatService.ForwardAsResponses(attemptCtx, c, account, forwardBody)
 		} else if compositeOrPoolDispatchActive(isPoolRequest, schedAPIKey) && compositePoolAccountDelegatesResponsesToOpenAI(account) {
 			// 纯 OpenAI 族 / 原生 Responses 账号在池激活时委派 OpenAI 网关 Responses
 			// 链：入站同族优先（零或近零转换），响应写回与 failover 错误信封都由该
@@ -529,11 +594,82 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			result, err = h.gatewayService.ForwardAsResponses(attemptCtx, c, account, forwardBody, parsedReq)
 		}
 
+		if probeResponse != nil {
+			c.Writer = probeResponse.ResponseWriter
+			if err == nil {
+				err = probeResponse.validate()
+			}
+			if err != nil && probeResponse.size >= 0 {
+				if probeResponse.status >= http.StatusBadRequest {
+					_ = probeResponse.finish(nil)
+				} else {
+					probeResponse.settlementError()
+				}
+			}
+		}
+
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
 		}
 		if delegated {
 			h.recordDelegatedCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, body, clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""))
+		}
+		if service.IsUpstreamModerationDenied(err) {
+			return
+		}
+
+		// 提交 usage 记录。成功路径与"流中断但 Forward 已观测到 usage 的部分结果"
+		// 错误路径共用；failover 错误恒定 result=nil，不会重复计费。
+		submitForwardUsage := func(result *service.ForwardResult) {
+			h.apiKeyService.ObserveClaudeGroupAntiDistillationUsage(c.Request.Context(), apiKey, account, result, err, body)
+			userAgent := c.GetHeader("User-Agent")
+			clientIP := ip.GetClientIP(c)
+			requestPayloadHash := service.HashUsageRequestPayload(body)
+			inboundEndpoint := GetInboundEndpoint(c)
+			upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
+
+			if err == nil {
+				service.ConfirmGroupRouteServed(c.Request.Context(), apiKey)
+			}
+			quotaPlatform := service.QuotaPlatform(attemptCtx, apiKey)
+			sessionID := service.ExtractClientSessionID(c)
+			stampForwardRequestedReasoningEffort(result, service.RequestedReasoningEffortFromContext(c.Request.Context()))
+			record := func(ctx context.Context) error {
+				return h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
+					Result:             result,
+					QuotaPlatform:      quotaPlatform,
+					APIKey:             apiKey,
+					User:               apiKey.User,
+					Account:            account,
+					Subscription:       subscription,
+					PricingAt:          pricingAt,
+					InboundEndpoint:    inboundEndpoint,
+					UpstreamEndpoint:   upstreamEndpoint,
+					UserAgent:          userAgent,
+					IPAddress:          clientIP,
+					RequestPayloadHash: requestPayloadHash,
+					APIKeyService:      h.apiKeyService,
+					SessionID:          sessionID,
+					ChannelUsageFields: clientRequestedUsageFields(c, billingChannelMapping, reqModel, result.UpstreamModel),
+				})
+			}
+			if probeResponse != nil && err == nil {
+				result.ProbePenaltyEligible = true
+				if billingErr := record(service.WithProbePenaltyResult(context.WithoutCancel(c.Request.Context()), result)); billingErr != nil {
+					reqLog.Error("gateway.probe_penalty_settlement_failed", zap.Error(billingErr))
+					probeResponse.settlementError()
+					return
+				}
+				if responseErr := probeResponse.finish(result); responseErr != nil {
+					reqLog.Error("gateway.probe_penalty_response_failed", zap.Error(responseErr))
+				}
+				return
+			}
+			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
+				if billingErr := record(ctx); billingErr != nil {
+					reqLog.Error("gateway.record_usage_failed", zap.Error(billingErr))
+				}
+			})
 		}
 
 		// 池委派 OpenAI 网关链的结果按 OpenAI 口径入账（见 submitDelegatedOpenAIUsage）。
@@ -552,50 +688,6 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				RequestPayloadHash: service.HashUsageRequestPayload(body),
 				ChannelUsageFields: clientRequestedUsageFields(c, billingChannelMapping, reqModel, delegatedResult.UpstreamModel),
 				LogComponent:       "handler.gateway.responses",
-			})
-		}
-
-		// 提交 usage 记录。成功路径与"流中断但 Forward 已观测到 usage 的部分结果"
-		// 错误路径共用；failover 错误恒定 result=nil，不会重复计费。
-		submitForwardUsage := func(result *service.ForwardResult) {
-			userAgent := c.GetHeader("User-Agent")
-			clientIP := ip.GetClientIP(c)
-			requestPayloadHash := service.HashUsageRequestPayload(body)
-			inboundEndpoint := GetInboundEndpoint(c)
-			upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
-
-			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
-			// 池请求按选中平台计量 user×platform 配额（attempt ctx 携带 resolved
-			// 平台）；非池保持准入语义不变。
-			if isPoolAttempt {
-				quotaPlatform = service.QuotaPlatform(attemptPolicy.AttemptCtx, apiKey)
-			}
-			sessionID := service.ExtractClientSessionID(c)
-			stampForwardRequestedReasoningEffort(result, service.RequestedReasoningEffortFromContext(c.Request.Context()))
-			channelUsageFields := clientRequestedUsageFields(c, billingChannelMapping, reqModel, result.UpstreamModel)
-			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
-				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
-					Result:             result,
-					QuotaPlatform:      quotaPlatform,
-					APIKey:             apiKey,
-					User:               apiKey.User,
-					Account:            account,
-					Subscription:       subscription,
-					PricingAt:          pricingAt,
-					InboundEndpoint:    inboundEndpoint,
-					UpstreamEndpoint:   upstreamEndpoint,
-					UserAgent:          userAgent,
-					IPAddress:          clientIP,
-					RequestPayloadHash: requestPayloadHash,
-					APIKeyService:      h.apiKeyService,
-					SessionID:          sessionID,
-					ChannelUsageFields: channelUsageFields,
-				}); err != nil {
-					reqLog.Error("gateway.responses.record_usage_failed",
-						zap.Int64("account_id", account.ID),
-						zap.Error(err),
-					)
-				}
 			})
 		}
 
@@ -646,9 +738,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		// 6. Record usage
 		if delegatedResult != nil {
 			submitDelegatedUsage()
-		} else {
-			submitForwardUsage(result)
+			return
 		}
+		submitForwardUsage(result)
 		return
 	}
 }
