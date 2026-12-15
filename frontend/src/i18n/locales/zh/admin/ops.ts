@@ -11,6 +11,20 @@ export default {
       title: '运维监控',
       description: '运维监控与排障',
       // Dashboard
+      resources: {
+        title: '服务器资源',
+        cores: '{count} 核',
+        sampled: '采样时间 {time}',
+        host: '整机',
+        gateway: '模型网关',
+        application: '主应用',
+        postgres: 'PostgreSQL',
+        redis: 'Redis',
+        shared: '共享整机',
+        unavailable: '暂时无法获取最新的服务器数据，请检查采集服务。',
+        missing: '暂无采样',
+        scope: 'CPU 按整机算力计算。内存按各服务上限计算，共享整机的服务按物理内存计算。各项上限不相加。'
+      },
       systemHealth: '系统健康',
       outputTps: '单次输出 TPS',
       outputTpsSamples: '有效样本：{count}',

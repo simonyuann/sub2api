@@ -51,7 +51,7 @@ func (h *OpsHandler) GetDashboardOverview(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Success(c, data)
+	response.Success(c, dashboardWithResources(data))
 }
 
 // GetDashboardThroughputTrend returns throughput time series (raw path).

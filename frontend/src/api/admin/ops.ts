@@ -32,7 +32,24 @@ export type OpsUpstreamErrorEvent = {
   reported_headers?: Record<string, string>
 }
 
+export interface ResourceReading {
+  cpu_percent: number | null
+  used_bytes: number
+  limit_bytes: number | null
+}
+
+export interface NodeResources {
+  captured_at: string
+  cores: number
+  host: ResourceReading | null
+  gateway: ResourceReading | null
+  application: ResourceReading | null
+  postgres: ResourceReading | null
+  redis: ResourceReading | null
+}
+
 export interface OpsDashboardOverview {
+  node_resources?: NodeResources | null
   start_time: string
   end_time: string
   platform: string

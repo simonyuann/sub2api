@@ -1,0 +1,29 @@
+[Unit]
+Description=Sub2API host and service resource samples
+After=docker.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=aihub-ops
+StateDirectoryMode=0755
+UMask=0022
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/aihub-ops-resources.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=64M
+CPUQuota=5%
+
+[Install]
+WantedBy=multi-user.target

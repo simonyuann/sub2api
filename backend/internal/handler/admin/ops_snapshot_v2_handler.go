@@ -18,7 +18,7 @@ var opsDashboardSnapshotV2Cache = newSnapshotCache(30 * time.Second)
 type opsDashboardSnapshotV2Response struct {
 	GeneratedAt string `json:"generated_at"`
 
-	Overview        *service.OpsDashboardOverview       `json:"overview"`
+	Overview        *opsOverviewWithResources           `json:"overview"`
 	ThroughputTrend *service.OpsThroughputTrendResponse `json:"throughput_trend"`
 	ErrorTrend      *service.OpsErrorTrendResponse      `json:"error_trend"`
 }
@@ -130,7 +130,7 @@ func (h *OpsHandler) GetDashboardSnapshotV2(c *gin.Context) {
 
 	resp := &opsDashboardSnapshotV2Response{
 		GeneratedAt:     time.Now().UTC().Format(time.RFC3339),
-		Overview:        overview,
+		Overview:        dashboardWithResources(overview),
 		ThroughputTrend: trend,
 		ErrorTrend:      errTrend,
 	}

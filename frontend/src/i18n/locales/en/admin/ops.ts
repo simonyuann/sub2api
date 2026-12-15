@@ -11,6 +11,20 @@ export default {
       title: 'Ops Monitoring',
       description: 'Operational monitoring and troubleshooting',
       // Dashboard
+      resources: {
+        title: 'Server resources',
+        cores: '{count} cores',
+        sampled: 'Sampled at {time}',
+        host: 'Host',
+        gateway: 'Model gateway',
+        application: 'Main application',
+        postgres: 'PostgreSQL',
+        redis: 'Redis',
+        shared: 'Shared',
+        unavailable: 'No fresh server data. Check the resource collector.',
+        missing: 'No sample',
+        scope: 'CPU is a share of all host cores. Memory uses each service limit or physical RAM for shared services. Limits overlap.'
+      },
       systemHealth: 'System Health',
       outputTps: 'Per-request output TPS',
       outputTpsSamples: 'Valid samples: {count}',
