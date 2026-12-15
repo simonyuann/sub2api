@@ -31,7 +31,7 @@ def discover():
                 found[NAMES[name]].append(scope)
                 break
     paths = {k: v[0] for k, v in found.items() if len(v) == 1}
-    paths["gateway"] = SLICE / "aihub-gateway.service"
+    paths["gateway"] = SLICE / "aihub-gateway-v295.service"
     return paths
 
 
