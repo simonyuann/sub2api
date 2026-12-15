@@ -19,7 +19,6 @@ export default {
         gateway: 'Model gateway',
         application: 'Main application',
         combinedApp: 'Application and gateway',
-        combinedScope: 'The application serves both web and model requests. CPU is a share of all host cores. App memory uses the container limit. PostgreSQL and Redis share host RAM.',
         postgres: 'PostgreSQL',
         redis: 'Redis',
         shared: 'Shared',

@@ -80,7 +80,6 @@ function bar(value: number | null, memory = false) {
           <p v-else class="mt-4 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.ops.resources.missing') }}</p>
         </div>
       </div>
-      <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ combined ? t('admin.ops.resources.combinedScope') : t('admin.ops.resources.scope') }}</p>
     </template>
   </section>
 </template>

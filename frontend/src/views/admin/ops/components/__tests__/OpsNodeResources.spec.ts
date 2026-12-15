@@ -51,6 +51,7 @@ describe('server resource readings', () => {
     expect(w.text()).toContain('6 GiB')
     expect(w.text()).not.toContain('6.25 GiB')
     expect(w.html()).toContain('xl:grid-cols-4')
+    expect(w.findAll('p')).toHaveLength(0)
     expect(view({ ...snapshot, gateway: null }, 'en').text()).toContain('Application and gateway')
   })
   it('does not show stale measurements', () => {

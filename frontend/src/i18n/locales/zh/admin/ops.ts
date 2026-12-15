@@ -19,7 +19,6 @@ export default {
         gateway: '模型网关',
         application: '主应用',
         combinedApp: '主应用（含模型网关）',
-        combinedScope: '主应用同时处理网页和模型请求。CPU 按整机算力计算，主应用内存按容器上限计算，PostgreSQL 和 Redis 共享整机内存。',
         postgres: 'PostgreSQL',
         redis: 'Redis',
         shared: '共享整机',
