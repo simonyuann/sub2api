@@ -7,7 +7,8 @@ const props = defineProps<{ snapshot: NodeResources }>()
 const { t, locale } = useI18n()
 const keys = ['host', 'gateway', 'application', 'postgres', 'redis'] as const
 const captured = computed(() => new Date(props.snapshot.captured_at).toLocaleTimeString(locale.value, { hour12: false }))
-const rows = computed(() => keys.map(key => {
+const combined = computed(() => props.snapshot.combined === true)
+const rows = computed(() => keys.filter(key => !combined.value || key !== 'gateway').map(key => {
   const data = props.snapshot[key]
   const capacity = data?.limit_bytes ?? props.snapshot.host?.limit_bytes
   const percent = data && capacity ? data.used_bytes / capacity * 100 : null
@@ -48,14 +49,14 @@ function bar(value: number | null, memory = false) {
       {{ t('admin.ops.resources.unavailable') }}
     </p>
     <template v-else>
-      <div class="grid grid-cols-2 gap-2 sm:gap-3 xl:grid-cols-5">
+      <div class="grid grid-cols-2 gap-2 sm:gap-3" :class="combined ? 'xl:grid-cols-4' : 'xl:grid-cols-5'">
         <div
           v-for="row in rows" :key="row.key" :data-testid="'resource-' + row.key"
           class="min-w-0 rounded-xl p-3 tabular-nums"
-          :class="row.key === 'host' ? 'col-span-2 bg-blue-50/80 dark:bg-blue-950/40 xl:col-span-1' : 'bg-gray-50 dark:bg-dark-900'"
+          :class="row.key === 'host' ? ['bg-blue-50/80 dark:bg-blue-950/40', { 'col-span-2 xl:col-span-1': !combined }] : 'bg-gray-50 dark:bg-dark-900'"
         >
           <div class="text-sm font-bold text-gray-900 dark:text-white">
-            {{ t('admin.ops.resources.' + row.key) }}
+            {{ combined && row.key === 'application' ? t('admin.ops.resources.combinedApp') : t('admin.ops.resources.' + row.key) }}
           </div>
           <template v-if="row.data">
             <div class="mt-2 flex justify-between text-xs text-gray-600 dark:text-gray-300">
@@ -79,7 +80,7 @@ function bar(value: number | null, memory = false) {
           <p v-else class="mt-4 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.ops.resources.missing') }}</p>
         </div>
       </div>
-      <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.ops.resources.scope') }}</p>
+      <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ combined ? t('admin.ops.resources.combinedScope') : t('admin.ops.resources.scope') }}</p>
     </template>
   </section>
 </template>

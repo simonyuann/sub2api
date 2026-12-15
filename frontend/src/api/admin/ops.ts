@@ -39,6 +39,7 @@ export interface ResourceReading {
 }
 
 export interface NodeResources {
+  combined?: boolean
   captured_at: string
   cores: number
   host: ResourceReading | null

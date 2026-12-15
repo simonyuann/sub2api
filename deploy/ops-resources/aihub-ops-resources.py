@@ -31,7 +31,6 @@ def discover():
                 found[NAMES[name]].append(scope)
                 break
     paths = {k: v[0] for k, v in found.items() if len(v) == 1}
-    paths["gateway"] = SLICE / "aihub-gateway-v295.service"
     return paths
 
 
@@ -74,7 +73,7 @@ def snapshot(prev, cur):
     ticks = h[0] - prev[1][0]
     pct = 100 * (1 - (h[1] - prev[1][1]) / ticks) if ticks > 0 else None
     result = {"captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-              "cores": h[2], "host": stats(pct, h[3], h[4])}
+              "combined": True, "cores": h[2], "host": stats(pct, h[3], h[4])}
     for key, (inode, cpu, used, limit) in scopes.items():
         old = prev[2].get(key)
         valid = old and old[0] == inode and old[1] <= cpu and elapsed > 0

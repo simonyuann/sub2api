@@ -23,6 +23,7 @@ type resourceReading struct {
 }
 
 type nodeResources struct {
+	Combined    bool             `json:"combined,omitempty"`
 	CapturedAt  time.Time        `json:"captured_at"`
 	Cores       int              `json:"cores"`
 	Host        *resourceReading `json:"host"`

@@ -27,6 +27,19 @@ func TestOpsHostResourcesSnapshot(t *testing.T) {
 	}
 }
 
+func TestCombinedHostResources(t *testing.T) {
+	now := time.Date(2026, 12, 15, 4, 45, 54, 0, time.UTC)
+	data := `{"captured_at":"2026-12-15T04:45:54Z","cores":8,"combined":true,"host":{"used_bytes":200,"limit_bytes":1000},"application":{"used_bytes":100,"limit_bytes":500}}`
+	snap := decodeNodeResources(strings.NewReader(data), now)
+	if !snap.Combined || snap.Gateway != nil || snap.Application == nil || snap.Application.UsedBytes != 100 {
+		t.Fatalf("unexpected combined snapshot: %+v", snap)
+	}
+	buf, err := json.Marshal(snap)
+	if err != nil || !strings.Contains(string(buf), `"combined":true`) {
+		t.Fatal("combined flag missing")
+	}
+}
+
 func TestOpsHostResourcesCompatibility(t *testing.T) {
 	t.Setenv("OPS_HOST_RESOURCES", "")
 	overview := &service.OpsDashboardOverview{SuccessCount: 77}

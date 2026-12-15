@@ -41,6 +41,18 @@ describe('server resource readings', () => {
     expect(w.get('[data-testid="resource-gateway"]').text()).toContain('No sample')
     expect(w.text()).toContain('Main application')
   })
+  it('shows one combined reading and a four-column layout only when explicitly configured', () => {
+    const snapshot = { ...sample, combined: true, application: { cpu_percent: 12, used_bytes: 1.5 * gb, limit_bytes: 6 * gb } }
+    const w = view(snapshot)
+    expect(w.findAll('[data-testid^="resource-"]')).toHaveLength(4)
+    expect(w.find('[data-testid="resource-gateway"]').exists()).toBe(false)
+    expect(w.get('[data-testid="resource-application"]').text()).toContain('主应用（含模型网关）')
+    expect(w.text()).toContain('25%')
+    expect(w.text()).toContain('6 GiB')
+    expect(w.text()).not.toContain('6.25 GiB')
+    expect(w.html()).toContain('xl:grid-cols-4')
+    expect(view({ ...snapshot, gateway: null }, 'en').text()).toContain('Application and gateway')
+  })
   it('does not show stale measurements', () => {
     const w = view({ ...sample, host: null })
     expect(w.text()).toContain('暂时无法')
