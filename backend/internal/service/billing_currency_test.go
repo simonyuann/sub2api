@@ -64,6 +64,28 @@ func TestNativeCNYBillingPolicies(t *testing.T) {
 		t.Fatalf("RMB recharge changed: %+v", quote)
 	}
 
+	t.Run("multi-turn reservation and settlement convert once", func(t *testing.T) {
+		const model = "gpt-6.3-astra"
+		videoGroup := &Group{ID: 7, Platform: PlatformOpenAI, RateMultiplier: 1, ModelPricing: []ChannelModelPricing{
+			{Models: []string{model}, BillingMode: BillingModeToken, InputPrice: f(0.001), OutputPrice: f(0.002)},
+		}}
+		key := &APIKey{User: &User{ID: 1}, GroupID: &videoGroup.ID, Group: videoGroup}
+		request := InflightEstimateRequest{Model: model, BodyBytes: 4000, Turns: 2}
+		reserved, known := newInflightEstimateGateway(t, nil).EstimateInflightReservation(t.Context(), key, request)
+		if !known || math.Abs(reserved-49) > 1e-8 {
+			t.Fatalf("reserved=%v known=%t want 49 CNY", reserved, known)
+		}
+		gateway := &OpenAIGatewayService{billingService: billing, resolver: resolver}
+		result := &OpenAIForwardResult{TurnUsages: []OpenAIUsage{
+			{InputTokens: 1000, OutputTokens: 1000}, {InputTokens: 2000, OutputTokens: 1000},
+		}}
+		cost, err := gateway.calculateOpenAIRecordUsageCost(t.Context(), result, key, []string{model},
+			1, 1, 1, 1, UsageTokens{InputTokens: 3000, OutputTokens: 2000}, "", nil, false, time.Now())
+		if err != nil || cost == nil || cost.BillingCurrency != "CNY" || cost.FXRate != 7 || math.Abs(cost.ActualCost-49) > 1e-8 {
+			t.Fatalf("settled=%+v err=%v want 49 CNY", cost, err)
+		}
+	})
+
 	t.Run("media and tools settle once in ledger currency", func(t *testing.T) {
 		gateway := &OpenAIGatewayService{billingService: billing}
 		key := &APIKey{User: &User{}, Group: &Group{RateMultiplier: 0.5}}

@@ -212,7 +212,7 @@ describe('admin UsageTable tooltip', () => {
       expect(wrapper.find('[data-request-id="refused"]').text()).toContain(messages.imageSafetyRejected)
       expect(wrapper.find('[data-request-id="failed"]').text()).toContain(messages.imageGenerationFailed)
       expect(wrapper.find('[data-request-id="unknown"] [data-testid="image-failure-status"]').exists()).toBe(false)
-      expect(wrapper.find('[data-request-id="refused"]').text()).toContain('$0.000000')
+      expect(wrapper.find('[data-request-id="refused"]').text()).toContain('¥0.000000')
     } finally {
       wrapper.unmount()
       locale = 'en'
@@ -497,17 +497,17 @@ describe('admin UsageTable tooltip', () => {
     expect(text).toContain('Account rate')
     expect(text).toContain('User billed')
     expect(text).toContain('Account billed')
-    expect(text).toContain('¥0.0929')
+    expect(text).toContain('¥0.09288300')
     expect(text).toContain('¥5.0000 / 1M tokens')
     expect(text).toContain('¥30.0000 / 1M tokens')
-    expect(text).toContain('¥0.0696')
+    expect(text).toContain('¥0.06956800')
   })
 
   it.each([
-    ['token', 0.13, '¥0.1300'],
-    ['image', 0.16, '¥0.1600'],
-    ['per_request', 0.13, '¥0.1300'],
-  ] as const)('shows four decimal places in %s rows and cost details', async (billingMode, actualCost, expected) => {
+    ['token', 0.13, '¥0.130000'],
+    ['image', 0.16, '¥0.160000'],
+    ['per_request', 0.13, '¥0.130000'],
+  ] as const)('shows six decimals in %s rows and eight in the breakdown', async (billingMode, actualCost, expected) => {
     const row = {
       ...baseImageRow,
       billing_mode: billingMode,
@@ -532,14 +532,14 @@ describe('admin UsageTable tooltip', () => {
     await triggers[triggers.length - 1].trigger('mouseenter')
     const amounts = wrapper.get('.fixed').findAll('span').map(span => span.text())
     expect(amounts).toEqual(expect.arrayContaining([
-      '¥0.0001', '¥0.0003', '¥0.0101', '¥0.0201',
-      '¥0.0000', '¥0.0007', '¥0.2600', expected, '¥0.1501',
+      '¥0.00014000', '¥0.00026000', '¥0.01006000', '¥0.02006000',
+      '¥0.00003400', '¥0.00066000', '¥0.26000000', expected + '00', '¥0.15006000',
     ]))
     if (billingMode === 'image') expect(amounts).toContain('¥0.1300')
     wrapper.unmount()
   })
 
-  it('uses four decimal places for missing cost values', async () => {
+  it('formats missing unit prices and ledger costs as zero', async () => {
     const wrapper = mount(UsageTable, {
       props: {
         data: [{ ...baseImageRow, billing_mode: 'per_request', image_count: 0, total_cost: undefined, actual_cost: undefined }],
@@ -551,7 +551,7 @@ describe('admin UsageTable tooltip', () => {
     const triggers = wrapper.findAll('.group.relative')
     await triggers[triggers.length - 1].trigger('mouseenter')
     const amounts = wrapper.get('.fixed').findAll('span').map(span => span.text()).filter(text => text.startsWith('¥'))
-    expect(amounts).toEqual(['¥0.0000', '¥0.0000', '¥0.0000', '¥0.0000'])
+    expect(amounts).toEqual(['¥0.0000', '¥0.00000000', '¥0.00000000', '¥0.00000000'])
     wrapper.unmount()
   })
 
@@ -790,6 +790,39 @@ describe('admin UsageTable tooltip', () => {
 		expect(shown.find('[data-testid="user-upstream-response-model"]').text()).toContain('gpt-5.4-actual')
 		expect(shown.text()).not.toContain('Different model')
 		appStoreMocks.cachedPublicSettings = undefined
+	})
+
+	it.each([
+		{ sent: 'gemini-4-carbon-high', responseModel: 'gemini-4-carbon', expectedBadge: 'Possible version variant' },
+		{ sent: 'gemini-4-neon-xhigh', responseModel: 'gemini-4-neon', expectedBadge: 'Possible version variant' },
+		{ sent: 'gemini-4-neon-high', responseModel: 'gemini-4-neon-low', expectedBadge: 'Different model' },
+		{ sent: 'gemini-4-carbon-high', responseModel: 'gemini-4-neon', expectedBadge: 'Different model' },
+	])('classifies legacy Gemini tier audit rows $sent -> $responseModel', ({ sent, responseModel, expectedBadge }) => {
+		const wrapper = mount(UsageTable, {
+			props: {
+				data: [{
+					request_id: `req-${sent}-${responseModel}`,
+					model: sent,
+					upstream_model: sent,
+					upstream_response_model: responseModel,
+					upstream_model_mismatch: true,
+				}],
+				loading: false,
+				columns: [],
+			},
+			global: {
+				stubs: {
+					DataTable: DataTableStub,
+					EmptyState: true,
+					Icon: true,
+					Teleport: true,
+				},
+			},
+		})
+
+		const text = wrapper.text()
+		expect(text).toContain(responseModel)
+		expect(text).toContain(expectedBadge)
 	})
 
   it.each([
@@ -1516,7 +1549,7 @@ describe('Free Fast customer cost snapshot', () => {
       await wrapper.get('button[aria-label="Cost Breakdown"]').trigger('click')
       await nextTick()
       const text = wrapper.get('[role="tooltip"]').text()
-      for (const amount of ['$0.00071000', '$0.00095000', '$0.00166000', '$0.01000000']) expect(text).toContain(amount)
+      for (const amount of ['¥0.00071000', '¥0.00095000', '¥0.00166000', '¥0.01000000']) expect(text).toContain(amount)
       expect(row.total_cost).toBe(.00332)
     } finally { wrapper.unmount() }
   })
@@ -1541,15 +1574,15 @@ describe('Free Fast customer cost snapshot', () => {
       await wrapper.get('button[aria-label="Cost Breakdown"]').trigger('click')
       await nextTick()
       const text = wrapper.get('[role="tooltip"]').text()
-      expect(text).toContain('$10.00')
-      expect(text).toContain('$50.00')
-      expect(text).toContain('$0.00071000')
-      expect(text).toContain('$0.00095000')
-      expect(text).toContain('$0.00099600')
+      expect(text).toContain('¥10.00')
+      expect(text).toContain('¥50.00')
+      expect(text).toContain('¥0.00071000')
+      expect(text).toContain('¥0.00095000')
+      expect(text).toContain('¥0.00099600')
       expect(text).toContain('Fast')
       expect(text).not.toMatch(/Free Fast|Fast 加速免费|按 Standard 计费/)
-      expect(text).not.toContain('$20.00')
-      if (showAccountBilling) expect(text).toContain('$0.00166000')
+      expect(text).not.toContain('¥20.00')
+      if (showAccountBilling) expect(text).toContain('¥0.00166000')
       expect(row.input_cost).toBe(0.00142)
     } finally { wrapper.unmount() }
   })
@@ -1571,12 +1604,12 @@ describe('Free Fast screenshot arithmetic and history', () => {
     const wrapper = await openCost({ ...freeFastCustomerCostFixture }, admin)
     try {
       const text = wrapper.get('[role="tooltip"]').text()
-      for (const amount of ['0.08345000', '0.00680000', '0.01496250', '0.03746900', '0.14268150', '0.07134075']) expect(text).toContain('$' + amount)
-      expect(text).toContain('$10.0000')
-      expect(text).toContain('$50.0000')
+      for (const amount of ['0.08345000', '0.00680000', '0.01496250', '0.03746900', '0.14268150', '0.07134075']) expect(text).toContain('¥' + amount)
+      expect(text).toContain('¥10.0000')
+      expect(text).toContain('¥50.0000')
       expect(text).toContain('0.50x')
       expect(text).toContain('Fast')
-      expect(text.includes('$0.27040050')).toBe(admin)
+      expect(text.includes('¥0.27040050')).toBe(admin)
       expect(text).not.toMatch(/Free Fast|Fast 加速免费|按 Standard 计费/)
     } finally { wrapper.unmount() }
   })
@@ -1587,10 +1620,10 @@ describe('Free Fast screenshot arithmetic and history', () => {
       const text = wrapper.get('[role="tooltip"]').text()
       expect(text).toContain('Input price—')
       expect(text).toContain('Input Cost—')
-      expect(text).toContain('$0.07134075')
-      expect(text).toContain('$0.27040050')
-      expect(text).not.toContain('$10.0000')
-      expect(text).not.toContain('$20.0000')
+      expect(text).toContain('¥0.07134075')
+      expect(text).toContain('¥0.27040050')
+      expect(text).not.toContain('¥10.0000')
+      expect(text).not.toContain('¥20.0000')
     } finally { wrapper.unmount() }
   })
 
@@ -1598,10 +1631,10 @@ describe('Free Fast screenshot arithmetic and history', () => {
     const wrapper = await openCost({ ...freeFastCustomerCostFixture, service_tier: tier, customer_cost_details: null, actual_cost: 0.2704005 * 0.5 })
     try {
       const text = wrapper.get('[role="tooltip"]').text()
-      expect(text).toContain('$20.0000')
-      expect(text).toContain('$100.0000')
-      expect(text).toContain('$0.16690000')
-      expect(text).toContain('$0.27040050')
+      expect(text).toContain('¥20.0000')
+      expect(text).toContain('¥100.0000')
+      expect(text).toContain('¥0.16690000')
+      expect(text).toContain('¥0.27040050')
     } finally { wrapper.unmount() }
   })
 
@@ -1613,8 +1646,8 @@ describe('Free Fast screenshot arithmetic and history', () => {
     try {
       const text = wrapper.get('[role="tooltip"]').text()
       expect(text).toContain('1.80x')
-      expect(text).toContain('$0.08345000')
-      expect(text).toContain('$0.25682670')
+      expect(text).toContain('¥0.08345000')
+      expect(text).toContain('¥0.25682670')
     } finally { wrapper.unmount() }
   })
 
@@ -1632,20 +1665,20 @@ describe('Free Fast screenshot arithmetic and history', () => {
     const raw = d.total_cost * 0.333333
     const wrapper = await openCost({ ...freeFastCustomerCostFixture, actual_cost: Number(raw.toFixed(8)),
       customer_cost_details: { ...d, multiplier: 0.333333, actual_cost: raw } })
-    try { expect(wrapper.get('[role="tooltip"]').text()).toContain('$10.0000') }
+    try { expect(wrapper.get('[role="tooltip"]').text()).toContain('¥10.0000') }
     finally { wrapper.unmount() }
   })
 
   it('preserves paid Priority prices when only canonical monetary rounding differs', async () => {
     const wrapper = await openCost({ ...freeFastCustomerCostFixture, customer_cost_details: null,
       rate_multiplier: 0.333333, actual_cost: Number((0.2704005 * 0.333333).toFixed(8)) })
-    try { expect(wrapper.get('[role="tooltip"]').text()).toContain('$20.0000') }
+    try { expect(wrapper.get('[role="tooltip"]').text()).toContain('¥20.0000') }
     finally { wrapper.unmount() }
   })
 
   it('accepts a saved Free Fast quote with the actual fast tier alias', async () => {
     const wrapper = await openCost({ ...freeFastCustomerCostFixture, service_tier: 'fast' })
-    try { expect(wrapper.get('[role="tooltip"]').text()).toContain('$10.0000') }
+    try { expect(wrapper.get('[role="tooltip"]').text()).toContain('¥10.0000') }
     finally { wrapper.unmount() }
   })
 
@@ -1658,7 +1691,7 @@ describe('Free Fast screenshot arithmetic and history', () => {
     const wrapper = await openCost({ ...freeFastCustomerCostFixture, customer_cost_details: null, ...fields })
     try {
       const text = wrapper.get('[role="tooltip"]').text()
-      expect(text).toContain('Input Cost$0.16690000')
+      expect(text).toContain('Input Cost¥0.16690000')
       expect(text).not.toContain('Input Cost—')
     } finally { wrapper.unmount() }
   })
@@ -1669,13 +1702,13 @@ describe('Free Fast screenshot arithmetic and history', () => {
       const text = wrapper.get('[role="tooltip"]').text()
       expect(text).toContain('Input price—')
       expect(text).toContain('Input Cost—')
-      expect(text).toContain('$0.07134075')
-      expect(text).not.toContain('$20.0000')
+      expect(text).toContain('¥0.07134075')
+      expect(text).not.toContain('¥20.0000')
     } finally { wrapper.unmount() }
   })
   it.each(['fast', 'default', 'flex'])('F1 paid %s control retains recorded prices without snapshot', async (tier) => {
     const wrapper = await openCost({ ...freeFastCustomerCostFixture, service_tier: tier, customer_cost_details: null, actual_cost: 0.13520025 })
-    try { expect(wrapper.get('[role="tooltip"]').text()).toContain('$20.0000') }
+    try { expect(wrapper.get('[role="tooltip"]').text()).toContain('¥20.0000') }
     finally { wrapper.unmount() }
   })
 
@@ -1688,10 +1721,10 @@ describe('Free Fast screenshot arithmetic and history', () => {
         cache_cost_details: [{ kind: 'write_30m', tokens: 11, unit_price: 0.0000125 }, { kind: 'write_12h', tokens: 13, unit_price: 0.000025 }, { kind: 'read', tokens: 17, unit_price: 0.000001 }] } }
     const wrapper = await openCost(row, admin)
     try {
-      expect(wrapper.get('[data-testid="cache-unit-read"]').text()).toContain('$1.0000')
-      expect(wrapper.get('[data-testid="cache-unit-write_30m"]').text()).toContain('$12.5000')
-      expect(wrapper.get('[data-testid="cache-unit-write_12h"]').text()).toContain('$25.0000')
-      expect(wrapper.get('[role="tooltip"]').text()).toContain('$0.00046250')
+      expect(wrapper.get('[data-testid="cache-unit-read"]').text()).toContain('¥1.0000')
+      expect(wrapper.get('[data-testid="cache-unit-write_30m"]').text()).toContain('¥12.5000')
+      expect(wrapper.get('[data-testid="cache-unit-write_12h"]').text()).toContain('¥25.0000')
+      expect(wrapper.get('[role="tooltip"]').text()).toContain('¥0.00046250')
     } finally { wrapper.unmount() }
   })
   it('G1 preserves v1 known amounts but does not invent missing cache unit prices', async () => {
@@ -1699,7 +1732,7 @@ describe('Free Fast screenshot arithmetic and history', () => {
     try {
       expect(wrapper.get('[data-testid="cache-unit-read"]').text()).toContain('—')
       expect(wrapper.get('[data-testid="cache-unit-write_30m"]').text()).toContain('—')
-      expect(wrapper.get('[role="tooltip"]').text()).toContain('$0.01496250')
+      expect(wrapper.get('[role="tooltip"]').text()).toContain('¥0.01496250')
     } finally { wrapper.unmount() }
   })
 
@@ -1720,8 +1753,8 @@ describe('Free Fast screenshot arithmetic and history', () => {
       customer_cost_details: { ...d, version: 2, cache_creation_cost: 0, cache_read_cost: 0, total_cost: 0.09025, actual_cost: 0.045125,
         cache_cost_details: [{ kind: 'write_30m', tokens: 1197, unit_price: 0 }, { kind: 'read', tokens: 37469, unit_price: 0 }] } })
     try {
-      expect(wrapper.get('[data-testid="cache-unit-read"]').text()).toContain('$0.0000')
-      expect(wrapper.get('[data-testid="cache-unit-write_30m"]').text()).toContain('$0.0000')
+      expect(wrapper.get('[data-testid="cache-unit-read"]').text()).toContain('¥0.0000')
+      expect(wrapper.get('[data-testid="cache-unit-write_30m"]').text()).toContain('¥0.0000')
     } finally { wrapper.unmount() }
   })
   it.each([
