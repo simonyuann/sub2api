@@ -18,6 +18,7 @@ const (
 type openAIGuardianParentAffinityContextKey struct{}
 
 type openAIGuardianParentAffinity struct {
+	parentSessionID    string
 	currentSessionHash string
 	legacySessionHash  string
 }
@@ -63,6 +64,7 @@ func WithOpenAIGuardianParentAffinity(ctx context.Context, c *gin.Context, body 
 		return ctx
 	}
 	return context.WithValue(ctx, openAIGuardianParentAffinityContextKey{}, openAIGuardianParentAffinity{
+		parentSessionID:    sanitizeSessionID(parentID),
 		currentSessionHash: currentHash,
 		legacySessionHash:  legacyHash,
 	})

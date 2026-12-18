@@ -495,6 +495,9 @@ func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Con
 	if !accountAllowedByAPIKeyGroup(ctx, account) {
 		return "group_membership_changed"
 	}
+	if !openAICompactionAllowed(ctx, account, requiredCapability, false) {
+		return "compaction_route_mismatch"
+	}
 	// account_model composite routes publish an alias that only accounts with an
 	// explicit model mapping own. Both scheduler modes (advanced and legacy) must
 	// enforce ownership before any priority/sticky/transport consideration; a

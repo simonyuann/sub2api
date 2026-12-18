@@ -2496,6 +2496,9 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if !accountAllowedByAPIKeyGroup(ctx, account) {
 		return false, "group_membership_changed"
 	}
+	if !openAICompactionAllowed(ctx, account, req.RequiredCapability, false) {
+		return false, "compaction_route_mismatch"
+	}
 	if s != nil && s.service != nil && !s.service.openAI409AccountRouteSupported(ctx, account, req.RequestedModel) {
 		return false, "readable_rebuild_route_unsupported"
 	}

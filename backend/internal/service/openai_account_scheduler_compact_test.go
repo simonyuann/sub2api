@@ -174,7 +174,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_NativeCompactionIgnores
 	}
 }
 
-func TestOpenAIGatewayService_SelectAccountWithScheduler_NativeCompactionAllowsForceOff(t *testing.T) {
+func TestOpenAIGatewayService_SelectAccountWithScheduler_NativeCompactionRejectsForceOff(t *testing.T) {
 	for _, advanced := range []bool{false, true} {
 		t.Run(map[bool]string{false: "legacy_scheduler", true: "advanced_scheduler"}[advanced], func(t *testing.T) {
 			resetOpenAIAdvancedSchedulerSettingCacheForTest()
@@ -191,7 +191,14 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_NativeCompactionAllowsF
 				},
 			}}, advanced)
 
-			selection, err := selectOpenAICompactionSchedulerTestAccount(t, svc, 91008, false)
+			groupID := int64(91008)
+			selection, _, err := svc.SelectAccountWithSchedulerForCapability(
+				context.Background(), &groupID, "", "", "gpt-5.6-sol", nil,
+				OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityResponsesCompact, false, false, false)
+			require.ErrorIs(t, err, ErrNoAvailableAccounts)
+			require.Nil(t, selection)
+			// An ordinary Responses turn still belongs on this account.
+			selection, err = selectOpenAICompactionSchedulerTestAccount(t, svc, groupID, false)
 			require.NoError(t, err)
 			require.NotNil(t, selection)
 			require.Equal(t, int64(71013), selection.Account.ID)

@@ -2429,6 +2429,11 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 		// 配置集校验。
 		capability = OpenAIEndpointCapabilityChatCompletions
 	case OpenAIEndpointCapabilityResponsesCompact:
+		// V2 honors an explicit opt-out, but a failed legacy probe does not
+		// imply that a provider cannot process an inline compaction trigger.
+		if a.GetOpenAICompactMode() == OpenAICompactModeForceOff {
+			return false
+		}
 		// 与 OpenAIEndpointCapabilityResponses 的唯一区别：DeepSeek 语义上游的压缩
 		// 回合由 chat 桥承接（改写为普通 CC 请求 + 回程合成 compaction item，见
 		// shouldForwardDeepSeekResponsesCompactViaChatCompletions），因此不要求

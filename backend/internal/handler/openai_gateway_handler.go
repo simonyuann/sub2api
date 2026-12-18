@@ -1098,6 +1098,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	c.Request = c.Request.WithContext(service.WithOpenAIGuardianParentAffinity(
 		c.Request.Context(), c, sessionHashBody, reqModel,
 	))
+	if requestPlatform == service.PlatformOpenAI {
+		route, routeErr := h.gatewayService.OpenAICompactionRoute(c.Request.Context(), c, apiKey, sessionHashBody, nativeV2)
+		if routeErr != nil {
+			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Could not verify compacted history. Please retry.", streamStarted)
+			return
+		}
+		c.Request = c.Request.WithContext(route.WithContext(c.Request.Context()))
+	}
 	requireCompact := legacyCompact
 
 	maxAccountSwitches := h.maxAccountSwitches
@@ -4061,6 +4069,16 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		schedulePreviousResponseCanMove := previousResponseCanMove && !strictPreviousResponseAffinity
 		reqLog.Debug("openai.websocket_account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		wsSelectionCtx, _ := compositePoolSelectionRetryContext(ctx, wsPoolDenials)
+		var compactRoute service.OpenAICompactionRoute
+		if requestPlatform == service.PlatformOpenAI {
+			route, routeErr := h.gatewayService.OpenAICompactionRoute(wsSelectionCtx, c, apiKey, wsAttemptMessage, false)
+			if routeErr != nil {
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "Could not verify compacted history. Please reconnect.")
+				return
+			}
+			compactRoute = route
+			wsSelectionCtx = route.WithContext(wsSelectionCtx)
+		}
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
 			wsSelectionCtx,
 			apiKey.GroupID,
@@ -4434,6 +4452,26 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				// BeforeTurn 中保留同一检查作为防御式兜底。
 				if cyberBlockedThisConn && !h.cyberPolicyLogOnly(c, apiKey) {
 					return newOpenAIWSLocalAdmissionCloseError(cyberSessionBlockedClientMsg)
+				}
+				// Later frames can start compaction on a socket selected for an
+				// ordinary turn. Refuse before upstream writes and let the client
+				// reconnect for a new selection. Do not replay an in-flight turn.
+				if requestPlatform == service.PlatformOpenAI {
+					route := compactRoute
+					if turn > 1 {
+						raw := clientPayload
+						if len(raw) == 0 {
+							raw = payload
+						}
+						var routeErr error
+						route, routeErr = h.gatewayService.OpenAICompactionRoute(ctx, c, apiKey, raw, false)
+						if routeErr != nil {
+							return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "Could not verify compacted history. Please reconnect.", routeErr)
+						}
+					}
+					if !route.Allows(account) {
+						return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "Compaction needs a compatible account. Please reconnect.", nil)
+					}
 				}
 				if turn == 1 {
 					setCyberTurnBody(turn, payload, firstIdentityDecision.effective)
