@@ -1908,6 +1908,10 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"openai_ws_force_http",
 		"openai_responses_mode",
 		"openai_responses_supported",
+		// Both schedulers filter compact turns on the candidate snapshot before
+		// loading the full account. Preserve the explicit opt-out on that path.
+		"openai_compact_mode",
+		"openai_compact_supported",
 		"deepseek_tools_supported", "deepseek_tools_mode",
 		// 透传开关必须进投影：候选过滤(ListSchedulableAccounts)读的是本投影，
 		// 而 Account.IsModelSupported 靠 extra 上的这两个键短路 model_mapping 白名单。

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,4 +33,22 @@ func TestIsolatedOpenAICompactionOwner(t *testing.T) {
 	_, err = lookup()
 	require.ErrorIs(t, err, failed)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCompactionSchedulingSnapshotHonorsForceOff(t *testing.T) {
+	full := service.Account{ID: 210, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Extra: map[string]any{
+		"openai_compact_mode":        service.OpenAICompactModeForceOff,
+		"openai_compact_supported":   true,
+		"openai_responses_supported": true,
+	}}
+	snapshot := buildSchedulerMetadataAccount(full)
+	require.Equal(t, service.OpenAICompactModeForceOff, snapshot.GetOpenAICompactMode())
+	require.False(t, snapshot.AllowsOpenAICompact())
+	require.False(t, snapshot.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityResponsesCompact))
+	require.True(t, snapshot.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityResponses))
+	full.Extra["openai_compact_mode"] = service.OpenAICompactModeAuto
+	full.Extra["openai_compact_supported"] = false
+	snapshot = buildSchedulerMetadataAccount(full)
+	require.False(t, snapshot.AllowsOpenAICompact())
+	require.True(t, snapshot.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityResponsesCompact))
 }
