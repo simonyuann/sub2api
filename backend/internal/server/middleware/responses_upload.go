@@ -323,7 +323,7 @@ func (s *ResponsesUpload) Put(c *gin.Context) {
 }
 
 func (s *ResponsesUpload) fitsLocked(owner int64, size, count int) bool {
-	return s.total+size <= 512<<20 && s.perKey[owner]+size <= 256<<20 && len(s.blocks)+count <= 4096
+	return s.total+size <= 1024<<20 && s.perKey[owner]+size <= 512<<20 && len(s.blocks)+count <= 4096
 }
 
 // Verified blocks remain available if a later socket read fails.

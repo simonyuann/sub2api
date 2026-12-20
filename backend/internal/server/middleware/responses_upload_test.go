@@ -326,7 +326,7 @@ func TestResponsesUploadContentBlocks(t *testing.T) {
 		b, _ := json.Marshal(invalid)
 		send("POST", uploadPath, "alpha", "application/json", b, 400)
 	}
-	cache.total = 512 << 20
+	cache.total = 1024 << 20
 	send("POST", uploadPath, "alpha", "application/json", raw, 507)
 	cache.total = 0
 	plan := func(key, expected string) string {
