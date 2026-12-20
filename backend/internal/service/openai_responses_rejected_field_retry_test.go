@@ -619,6 +619,64 @@ func TestOpenAIGatewayService_OpenAIHTTPStripsInputNamespacesBeforeFirstForward(
 	}
 }
 
+func TestOpenAIGatewayService_RetriesRejectedMaxToolCalls(t *testing.T) {
+	body := []byte(`{"model":"gpt-6.1-terra","stream":true,"instructions":"test","max_tool_calls":3,"input":"hello","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"max_tool_calls":{"type":"integer"}}}}]}`)
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		newOpenAIRejectedFieldTestResponse(http.StatusBadRequest, `{"detail":"Unsupported parameter: max_tool_calls"}`),
+		newOpenAIRejectedFieldTestResponse(http.StatusOK, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\ndata: [DONE]\n\n"),
+	}}
+	upstream.responses[1].Header.Set("Content-Type", "text/event-stream")
+
+	result, err := newOpenAIRejectedFieldTestService(upstream).Forward(
+		context.Background(), newOpenAIRejectedFieldTestContext(body), newOpenAIOAuthNamespaceTestAccount(), body,
+	)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, upstream.bodies, 2)
+	require.Equal(t, int64(3), gjson.GetBytes(upstream.bodies[0], "max_tool_calls").Int())
+	require.False(t, gjson.GetBytes(upstream.bodies[1], "max_tool_calls").Exists())
+	require.Equal(t, "integer", gjson.GetBytes(upstream.bodies[1], "tools.0.parameters.properties.max_tool_calls.type").String())
+}
+
+func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyMaxToolCalls(t *testing.T) {
+	body := []byte(`{"max_tool_calls":3,"max_output_tokens":200,"input":"max_tool_calls"}`)
+	rejection := []byte(`{"error":{"code":"unsupported_parameter","param":"max_tool_calls","message":"Unsupported parameter: 'max_tool_calls'."}}`)
+	retry, reason, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, body, rejection)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "max_tool_calls parameter rejection", reason)
+	require.JSONEq(t, `{"max_output_tokens":200,"input":"max_tool_calls"}`, string(retry))
+
+	structured := []byte(`{"error":{"code":"unknown_parameter","param":"max_tool_calls"}}`)
+	next, _, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, body, structured)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, retry, next)
+
+	for _, tt := range []struct {
+		name              string
+		status            int
+		request, response []byte
+	}{
+		{"already removed", 400, retry, rejection},
+		{"different status", 429, body, rejection},
+		{"invalid value", 400, body, []byte(`{"error":{"code":"invalid_request_error","param":"max_tool_calls","message":"max_tool_calls must be positive"}}`)},
+		{"conflict", 400, body, []byte(`{"error":{"code":"unknown_parameter","param":"max_output_tokens","message":"Unknown parameter: max_tool_calls"}}`)},
+		{"other rejection", 400, body, []byte(`{"error":{"code":"unsupported_parameter","param":"max_tool_calls","message":"Unsupported parameter: max_calls"}}`)},
+		{"suggestion", 400, body, []byte(`{"detail":"Unsupported parameter: max_calls. Use max_tool_calls instead."}`)},
+		{"nested path", 400, body, []byte(`{"detail":"Unsupported parameter: max_tool_calls.limit"}`)},
+		{"nested only", 400, []byte(`{"input":[{"max_tool_calls":42}]}`), rejection},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			next, _, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(tt.status, tt.request, tt.response)
+			require.NoError(t, err)
+			require.False(t, changed)
+			require.Nil(t, next)
+		})
+	}
+}
+
 func TestOpenAIGatewayService_RetriesExplicitMaxOutputTokensRejection(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.5","stream":false,"max_output_tokens":4096,"input":[{"type":"message","role":"user","content":{"max_output_tokens":"keep"}}]}`)
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{

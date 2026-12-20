@@ -21,6 +21,7 @@ var (
 	openAIResponsesRejectedStatusParamPattern     = regexp.MustCompile(`(?i)^input\[(\d+)\]\.status$`)
 	openAIResponsesRejectedContentParamPattern    = regexp.MustCompile(`(?i)^input\[(\d+)\]\.content$`)
 	openAIResponsesRejectedCacheParamPattern      = regexp.MustCompile(`(?i)^input\[(\d+)\]\.prompt_cache_breakpoint$`)
+	openAIResponsesRejectedMaxToolCallsPattern    = regexp.MustCompile(`(?i)^(?:unknown|unsupported) parameter\s*(?::|=|is)?\s*["']?max_tool_calls["']?\.?$`)
 	openAIResponsesRejectedMessageParamPattern    = regexp.MustCompile(`(?i)(?:unknown|unsupported)[ _-]+parameter\s*(?::|=|is)?\s*["']?(max_output_tokens|truncation|input\[\d+\]\.(?:namespace|status))(?:["']|\b)`)
 	openAIResponsesInvalidTypeMessageParamPattern = regexp.MustCompile(`(?i)invalid[ _-]+type\s+for\s+["']?(input\[\d+\]\.content)(?:["']|\b)[^\n]*\b(?:got|received)\s+null\b`)
 	openAIResponsesMaxZeroContentMessagePattern   = regexp.MustCompile(`(?i)invalid\s+["']?(input\[\d+\]\.content)["']?\s*:\s*array too long\.[^\n]*maximum length 0\b`)
@@ -169,25 +170,27 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
 		if param == "" {
 			param = messageParam
 		}
+		// Keep the caller's tool budget on ambiguous errors, including a
+		// rejection of a nested path or a suggestion to use max_tool_calls.
+		if param == "max_tool_calls" && message != "" && messageParam != param {
+			return nil, "", false, nil
+		}
 		if index, ok := openAIResponsesRejectedNamespaceIndex(param); ok {
 			return removeOpenAIResponsesRejectedNamespaceAtIndex(body, index)
 		}
 		if index, ok := openAIResponsesRejectedStatusIndex(param); ok {
 			return removeOpenAIResponsesRejectedStatusAtIndex(body, index)
 		}
-		if param == "max_output_tokens" && gjson.GetBytes(body, "max_output_tokens").Exists() {
-			retryBody, err := sjson.DeleteBytes(body, "max_output_tokens")
-			if err != nil {
-				return nil, "", false, fmt.Errorf("delete rejected max_output_tokens: %w", err)
+		switch param {
+		case "max_output_tokens", "max_tool_calls", "truncation":
+			if !gjson.GetBytes(body, param).Exists() {
+				return nil, "", false, nil
 			}
-			return retryBody, "max_output_tokens parameter rejection", true, nil
-		}
-		if param == "truncation" && gjson.GetBytes(body, "truncation").Exists() {
-			retryBody, err := sjson.DeleteBytes(body, "truncation")
+			retryBody, err := sjson.DeleteBytes(body, param)
 			if err != nil {
-				return nil, "", false, fmt.Errorf("delete rejected truncation: %w", err)
+				return nil, "", false, fmt.Errorf("delete rejected %s: %w", param, err)
 			}
-			return retryBody, "truncation parameter rejection", true, nil
+			return retryBody, param + " parameter rejection", true, nil
 		}
 	}
 
@@ -218,7 +221,11 @@ func isExplicitOpenAIResponsesFieldRejection(code, message string) bool {
 }
 
 func openAIResponsesRejectedParamFromMessage(message string) string {
-	match := openAIResponsesRejectedMessageParamPattern.FindStringSubmatch(strings.TrimSpace(message))
+	message = strings.TrimSpace(message)
+	if openAIResponsesRejectedMaxToolCallsPattern.MatchString(message) {
+		return "max_tool_calls"
+	}
+	match := openAIResponsesRejectedMessageParamPattern.FindStringSubmatch(message)
 	if len(match) != 2 {
 		return ""
 	}
