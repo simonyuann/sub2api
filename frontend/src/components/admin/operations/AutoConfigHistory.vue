@@ -43,6 +43,10 @@
                 <details v-if="event.kind === 'config_saved' && event.details.config" class="mt-1 text-xs">
                   <summary class="w-fit cursor-pointer text-primary-600 dark:text-primary-400">{{ t('autoConfig.logs.snapshot') }}</summary>
                   <div class="mt-2 space-y-1 rounded-lg bg-gray-50 p-3 dark:bg-dark-800">
+                    <p v-if="event.details.config.openai_large_request_routing?.threshold_mib" class="break-words">
+                      {{ t('autoConfig.largeRequest.title') }} · {{ t(event.details.config.openai_large_request_routing.enabled ? 'autoConfig.logs.on' : 'autoConfig.logs.off') }}
+                      · &gt; {{ event.details.config.openai_large_request_routing.threshold_mib }} MiB · {{ groupIDs(event.details.config.openai_large_request_routing.account_ids) }}
+                    </p>
                     <template v-if="event.details.config.model_billing">
                       <p>{{ t('autoConfig.modelBilling.title') }}：{{ t(event.details.config.model_billing.enabled ? 'autoConfig.logs.on' : 'autoConfig.logs.off') }}</p>
                       <p v-for="rule in event.details.config.model_billing.rules" :key="rule.model" class="break-all">{{ rule.model }} · {{ rule.multiplier }}× · {{ rule.group_ids?.length ? t('autoConfig.modelBilling.groups') + '：' + groupIDs(rule.group_ids) : t('autoConfig.modelBilling.allGroups') }}</p>

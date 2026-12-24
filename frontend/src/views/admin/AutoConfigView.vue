@@ -8,6 +8,9 @@
       <button v-if="!draft && !loading" class="btn btn-secondary" @click="load">{{ t('autoConfig.retry') }}</button>
       <form v-if="draft" class="space-y-5" @submit.prevent="save">
         <p v-if="draft.runtime_blocked" role="alert" class="rounded-xl bg-amber-50 p-4 text-amber-800">{{ t('autoConfig.blocked') }}</p>
+        <fieldset :disabled="saving" class="min-w-0">
+          <OpenAILargeRequestRoutingCard v-model="draft.openai_large_request_routing" :saving="saving" @save="saveRouting" />
+        </fieldset>
         <div class="grid min-w-0 gap-5" data-testid="oauth-handling-panels">
           <fieldset :disabled="saving" class="min-w-0"><OAuthDegradationCard v-model="draft.degradation_action" :groups="groups" :user-id="auth.user?.id" /></fieldset>
         </div>
@@ -166,6 +169,8 @@ import SmartOpsPageHeader from '@/components/admin/operations/SmartOpsPageHeader
 import OAuthDegradationCard from '@/components/admin/operations/OAuthDegradationCard.vue'
 import OAuthAPIKeyDispositionCard from '@/components/admin/operations/OAuthAPIKeyDispositionCard.vue'
 import { oauthAPIKeyDispositionPayload, oauthAPIKeyDispositionError, type OAuthAPIKeyDispositionConfig } from '@/utils/oauthAPIKeyDisposition'
+import OpenAILargeRequestRoutingCard from '@/components/admin/operations/OpenAILargeRequestRoutingCard.vue'
+import { largeRequestRoutingDraft, largeRequestRoutingError, type OpenAILargeRequestRouting } from '@/utils/openaiLargeRequestRouting'
 import OpenAIAPIKeyFallbackCard from '@/components/admin/operations/OpenAIAPIKeyFallbackCard.vue'
 import { openaiAPIKeyFallbackPayload, openaiAPIKeyFallbackError, type OpenAIAPIKeyFallbackConfig, type OpenAIAPIKeyFallbackStatus } from '@/utils/openaiAPIKeyFallback'
 import { oauthDegradationPayload, oauthDegradationError, type OAuthDegradationConfig } from '@/utils/oauthDegradation'
@@ -180,14 +185,14 @@ import OAuthInitialModelSelection from '@/components/admin/operations/OAuthIniti
 import AutoConfigHistory from '@/components/admin/operations/AutoConfigHistory.vue'
 import { getModelBillingGroups } from '@/api/admin/autoConfig'
 import { getAll } from '@/api/admin/groups'
-import { getAutoConfig, saveAutoConfig, type AutoConfig } from '@/api/admin/autoConfig'
+import { getAutoConfig, saveAutoConfig, saveLargeRequestRouting, type AutoConfig } from '@/api/admin/autoConfig'
 import { listQualityPlans } from '@/api/admin/accountQuality'
 import type { ScheduledTestPlan } from '@/types'
 import type { Group } from '@/types'
 import { defaultModelBillingConfig, modelBillingConfigError, modelBillingPayload, type ModelBillingConfig, type ModelBillingRule } from '@/utils/modelBilling'
 const { t } = useI18n(), auth = useAuthStore()
 const DEFAULT_DISABLE_SCHEDULING_429_7D_THRESHOLD_PERCENT = 98
-const draft = ref<(AutoConfig & { base_rpm: number; apikey_disposition: OAuthAPIKeyDispositionConfig; openai_apikey_fallback: OpenAIAPIKeyFallbackConfig; openai_disable_scheduling_on_429_7d_threshold_percent: number; degradation_action: OAuthDegradationConfig; openai_ws_mode: OpenAIWSMode; openai_ws_sse_acceleration: boolean; openai_two_fa_admission: OpenAITwoFAAdmissionConfig; excel_bps: ExcelBPSDefaults; model_billing: ModelBillingConfig; model_mappings: OAuthModelMappingRule[] }) | null>(null), groups = ref<Group[]>([])
+const draft = ref<(AutoConfig & { openai_large_request_routing: OpenAILargeRequestRouting; base_rpm: number; apikey_disposition: OAuthAPIKeyDispositionConfig; openai_apikey_fallback: OpenAIAPIKeyFallbackConfig; openai_disable_scheduling_on_429_7d_threshold_percent: number; degradation_action: OAuthDegradationConfig; openai_ws_mode: OpenAIWSMode; openai_ws_sse_acceleration: boolean; openai_two_fa_admission: OpenAITwoFAAdmissionConfig; excel_bps: ExcelBPSDefaults; model_billing: ModelBillingConfig; model_mappings: OAuthModelMappingRule[] }) | null>(null), groups = ref<Group[]>([])
 const modelBillingGroups = ref<Group[]>([]), modelBillingGroupsLoading = ref(true), modelBillingGroupsFailed = ref(false)
 const loading = ref(false), saving = ref(false), error = ref(''), notice = ref('')
 const dispositionCard = ref<InstanceType<typeof OAuthAPIKeyDispositionCard> | null>(null)
@@ -249,7 +254,7 @@ function unavailableModelBillingGroups(rule: ModelBillingRule) {
 
 async function load() {
  const v = generation; loading.value = true; error.value = ''
- try { const [config, available] = await Promise.all([getAutoConfig(), getAll()]); if (validGeneration(v)) { draft.value = { ...config, base_rpm: config.base_rpm ?? 200, apikey_disposition: oauthAPIKeyDispositionPayload(config.apikey_disposition), degradation_action: oauthDegradationPayload(config.degradation_action), openai_apikey_fallback: openaiAPIKeyFallbackPayload(config.openai_apikey_fallback), openai_ws_mode: config.openai_ws_mode ?? OPENAI_WS_MODE_CTX_POOL, openai_ws_sse_acceleration: config.openai_ws_sse_acceleration ?? false, openai_totp_rotate_on_429: config.openai_totp_rotate_on_429 ?? false, openai_disable_scheduling_on_429: config.openai_disable_scheduling_on_429 ?? false, openai_disable_scheduling_on_429_7d_threshold_percent: config.openai_disable_scheduling_on_429_7d_threshold_percent ?? DEFAULT_DISABLE_SCHEDULING_429_7D_THRESHOLD_PERCENT, openai_two_fa_admission: config.openai_two_fa_admission ?? defaultOpenAITwoFAAdmissionConfig(), cost_multiplier: config.cost_multiplier ?? 0.07, model_mappings: config.model_mappings ?? defaultOAuthModelMappings(config.platform), model_billing: modelBillingPayload(config.model_billing ?? defaultModelBillingConfig()), excel_bps: config.excel_bps ?? defaultExcelBPSDefaults() }; fallbackStatus.value = config.openai_apikey_fallback_status ?? null; selectedQualityRule.value = config.quality_rule ? 'saved' : ''; groups.value = available.filter(g => g.status === 'active') } }
+ try { const [config, available] = await Promise.all([getAutoConfig(), getAll()]); if (validGeneration(v)) { draft.value = { ...config, openai_large_request_routing: largeRequestRoutingDraft(config.openai_large_request_routing), base_rpm: config.base_rpm ?? 200, apikey_disposition: oauthAPIKeyDispositionPayload(config.apikey_disposition), degradation_action: oauthDegradationPayload(config.degradation_action), openai_apikey_fallback: openaiAPIKeyFallbackPayload(config.openai_apikey_fallback), openai_ws_mode: config.openai_ws_mode ?? OPENAI_WS_MODE_CTX_POOL, openai_ws_sse_acceleration: config.openai_ws_sse_acceleration ?? false, openai_totp_rotate_on_429: config.openai_totp_rotate_on_429 ?? false, openai_disable_scheduling_on_429: config.openai_disable_scheduling_on_429 ?? false, openai_disable_scheduling_on_429_7d_threshold_percent: config.openai_disable_scheduling_on_429_7d_threshold_percent ?? DEFAULT_DISABLE_SCHEDULING_429_7D_THRESHOLD_PERCENT, openai_two_fa_admission: config.openai_two_fa_admission ?? defaultOpenAITwoFAAdmissionConfig(), cost_multiplier: config.cost_multiplier ?? 0.07, model_mappings: config.model_mappings ?? defaultOAuthModelMappings(config.platform), model_billing: modelBillingPayload(config.model_billing ?? defaultModelBillingConfig()), excel_bps: config.excel_bps ?? defaultExcelBPSDefaults() }; fallbackStatus.value = config.openai_apikey_fallback_status ?? null; selectedQualityRule.value = config.quality_rule ? 'saved' : ''; groups.value = available.filter(g => g.status === 'active') } }
  catch { if (validGeneration(v)) error.value = t('autoConfig.loadFailed') }
  finally { if (validGeneration(v)) loading.value = false }
 }
@@ -259,9 +264,40 @@ async function refreshFallbackStatus() {
  catch { if (validGeneration(v)) fallbackStatusFailed.value = true }
  finally { if (validGeneration(v)) fallbackStatusLoading.value = false }
 }
+async function saveRouting() {
+ const current = draft.value
+ if (!current || saving.value) return
+ const rule = largeRequestRoutingDraft(current.openai_large_request_routing)
+ const invalid = largeRequestRoutingError(rule)
+ if (invalid) { error.value = t(invalid); return }
+ const v = generation
+ saving.value = true
+ error.value = notice.value = ''
+ try {
+  const result = await saveLargeRequestRouting(rule, current.revision)
+  if (!validGeneration(v) || draft.value !== current) return
+  if (!result.openai_large_request_routing) {
+   error.value = t('autoConfig.largeRequest.unsupported')
+   return
+  }
+  current.revision = result.revision
+  current.openai_large_request_routing = largeRequestRoutingDraft(result.openai_large_request_routing)
+  notice.value = t('autoConfig.largeRequest.saved')
+  historyRefreshKey.value++
+ } catch (err) {
+  if (validGeneration(v)) {
+   const e = err as { status?: number; response?: { status?: number } }
+   error.value = t((e?.status ?? e?.response?.status) === 409 ? 'autoConfig.largeRequest.conflict' : 'autoConfig.largeRequest.failed')
+  }
+ } finally {
+  if (validGeneration(v)) saving.value = false
+ }
+}
 async function save() {
  if (!draft.value || saving.value) return
  const c = draft.value
+ const largeRequestError = largeRequestRoutingError(c.openai_large_request_routing)
+ if (largeRequestError) { error.value = t(largeRequestError); return }
  if (!Number.isInteger(c.base_rpm) || c.base_rpm < 0 || c.base_rpm > 10000) { error.value = t('autoConfig.rpm.invalid'); return }
  const dispositionError = oauthAPIKeyDispositionError(c.apikey_disposition) ?? dispositionCard.value?.validationError()
  if (dispositionError) { error.value = t(dispositionError); return }
@@ -282,7 +318,7 @@ async function save() {
  const costMultiplier = c.cost_multiplier ?? 0.07
  if (c.enabled && !c.group_ids.length || c.upgrade_enabled && !c.upgrade_group_ids.length || !Number.isFinite(costMultiplier) || costMultiplier < 0 || costMultiplier > 1000000 || [...initialFields, ...upgradeFields].some(f => !Number.isInteger(c[f.key]) || c[f.key] < ('min' in f ? f.min : 1) || c[f.key] > ('max' in f ? f.max : 10000))) { error.value = t('autoConfig.invalid'); return }
  const v = generation; saving.value = true; error.value = ''; notice.value = ''
- try { const { runtime_blocked: _blocked, openai_apikey_fallback_status: _fallbackStatus, ...payload } = c; const result = await saveAutoConfig({ ...payload, cost_multiplier: costMultiplier, openai_apikey_fallback: openaiAPIKeyFallbackPayload(c.openai_apikey_fallback), model_mappings: oauthModelMappingsPayload(c.model_mappings), model_billing: modelBillingPayload(c.model_billing), excel_bps: excelBPSDefaultsPayload(c.excel_bps) }); if (validGeneration(v)) { draft.value = { ...result, base_rpm: result.base_rpm ?? 200, apikey_disposition: oauthAPIKeyDispositionPayload(result.apikey_disposition), degradation_action: oauthDegradationPayload(result.degradation_action), openai_apikey_fallback: openaiAPIKeyFallbackPayload(result.openai_apikey_fallback), openai_ws_mode: result.openai_ws_mode ?? OPENAI_WS_MODE_CTX_POOL, openai_ws_sse_acceleration: result.openai_ws_sse_acceleration ?? false, openai_totp_rotate_on_429: result.openai_totp_rotate_on_429 ?? false, openai_disable_scheduling_on_429: result.openai_disable_scheduling_on_429 ?? false, openai_disable_scheduling_on_429_7d_threshold_percent: result.openai_disable_scheduling_on_429_7d_threshold_percent ?? DEFAULT_DISABLE_SCHEDULING_429_7D_THRESHOLD_PERCENT, openai_two_fa_admission: result.openai_two_fa_admission ?? defaultOpenAITwoFAAdmissionConfig(), cost_multiplier: result.cost_multiplier ?? 0.07, model_mappings: result.model_mappings ?? defaultOAuthModelMappings(result.platform), model_billing: modelBillingPayload(result.model_billing ?? defaultModelBillingConfig()), excel_bps: result.excel_bps ?? defaultExcelBPSDefaults() }; if (result.openai_apikey_fallback_status) fallbackStatus.value = result.openai_apikey_fallback_status; selectedQualityRule.value = result.quality_rule ? 'saved' : ''; notice.value = t('autoConfig.saved'); historyRefreshKey.value++ } }
+ try { const { runtime_blocked: _blocked, openai_apikey_fallback_status: _fallbackStatus, ...payload } = c; const result = await saveAutoConfig({ ...payload, cost_multiplier: costMultiplier, openai_apikey_fallback: openaiAPIKeyFallbackPayload(c.openai_apikey_fallback), model_mappings: oauthModelMappingsPayload(c.model_mappings), model_billing: modelBillingPayload(c.model_billing), excel_bps: excelBPSDefaultsPayload(c.excel_bps) }); if (validGeneration(v)) { draft.value = { ...result, openai_large_request_routing: largeRequestRoutingDraft(result.openai_large_request_routing), base_rpm: result.base_rpm ?? 200, apikey_disposition: oauthAPIKeyDispositionPayload(result.apikey_disposition), degradation_action: oauthDegradationPayload(result.degradation_action), openai_apikey_fallback: openaiAPIKeyFallbackPayload(result.openai_apikey_fallback), openai_ws_mode: result.openai_ws_mode ?? OPENAI_WS_MODE_CTX_POOL, openai_ws_sse_acceleration: result.openai_ws_sse_acceleration ?? false, openai_totp_rotate_on_429: result.openai_totp_rotate_on_429 ?? false, openai_disable_scheduling_on_429: result.openai_disable_scheduling_on_429 ?? false, openai_disable_scheduling_on_429_7d_threshold_percent: result.openai_disable_scheduling_on_429_7d_threshold_percent ?? DEFAULT_DISABLE_SCHEDULING_429_7D_THRESHOLD_PERCENT, openai_two_fa_admission: result.openai_two_fa_admission ?? defaultOpenAITwoFAAdmissionConfig(), cost_multiplier: result.cost_multiplier ?? 0.07, model_mappings: result.model_mappings ?? defaultOAuthModelMappings(result.platform), model_billing: modelBillingPayload(result.model_billing ?? defaultModelBillingConfig()), excel_bps: result.excel_bps ?? defaultExcelBPSDefaults() }; if (result.openai_apikey_fallback_status) fallbackStatus.value = result.openai_apikey_fallback_status; selectedQualityRule.value = result.quality_rule ? 'saved' : ''; notice.value = t('autoConfig.saved'); historyRefreshKey.value++ } }
  catch { if (validGeneration(v)) error.value = t('autoConfig.saveFailed') }
  finally { if (validGeneration(v)) saving.value = false }
 }

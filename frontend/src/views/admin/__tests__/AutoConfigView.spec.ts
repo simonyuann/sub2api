@@ -6,6 +6,7 @@ import AutoConfigView from '../AutoConfigView.vue'
 import NewFeatureBadge from '@/components/common/NewFeatureBadge.vue'
 import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
 import { useNewFeatureNoticeStore } from '@/stores/newFeatureNotices'
+import { apiClient } from '@/api/client'
 import { getAutoConfig, saveAutoConfig, type AutoConfig } from '@/api/admin/autoConfig'
 import { listQualityPlans } from '@/api/admin/accountQuality'
 import { getAll, list as listGroups } from '@/api/admin/groups'
@@ -30,9 +31,10 @@ vi.mock('@/api/admin/autoConfig', async importOriginal => ({ ...await importOrig
 vi.mock('@/api/admin/accountQuality', () => ({ listQualityPlans: vi.fn() }))
 vi.mock('@/api/admin/groups', () => ({ getAll: vi.fn(), list: vi.fn() }))
 vi.mock('@/api/admin/accounts', () => ({ list: vi.fn() }))
+vi.mock('@/api/admin', async () => ({ adminAPI: { accounts: await import('@/api/admin/accounts') } }))
 const fallbackPicker = '[data-testid="apikey-fallback-account-picker"]'
 const fallbackAccountInput = (id: number) => `${fallbackPicker} [data-account-id="${id}"] input`
-const config: AutoConfig = { apikey_disposition: oauthAPIKeyDispositionPayload(), openai_apikey_fallback: defaultOpenAIAPIKeyFallbackConfig(), degradation_action: defaultOAuthDegradationConfig(), openai_ws_mode: 'ctx_pool', openai_ws_sse_acceleration: false, openai_totp_rotate_on_429: false, openai_disable_scheduling_on_429: false, openai_disable_scheduling_on_429_7d_threshold_percent: 98, openai_two_fa_admission: defaultOpenAITwoFAAdmissionConfig(), model_billing: defaultModelBillingConfig(), model_mappings: defaultOAuthModelMappings('openai'), excel_bps: defaultExcelBPSDefaults(), enabled: false, platform: 'openai', priority: 50, load_factor: 1, concurrency: 3, base_rpm: 200, cost_multiplier: 0.07, group_ids: [], upgrade_enabled: false, upgrade_group_ids: [], successes_per_step: 20, upgrade_step: 1, max_concurrency: 100, cooldown_seconds: 60, revision: '' }
+const config: AutoConfig = { openai_large_request_routing: { enabled: false, threshold_mib: 32, account_ids: [] }, apikey_disposition: oauthAPIKeyDispositionPayload(), openai_apikey_fallback: defaultOpenAIAPIKeyFallbackConfig(), degradation_action: defaultOAuthDegradationConfig(), openai_ws_mode: 'ctx_pool', openai_ws_sse_acceleration: false, openai_totp_rotate_on_429: false, openai_disable_scheduling_on_429: false, openai_disable_scheduling_on_429_7d_threshold_percent: 98, openai_two_fa_admission: defaultOpenAITwoFAAdmissionConfig(), model_billing: defaultModelBillingConfig(), model_mappings: defaultOAuthModelMappings('openai'), excel_bps: defaultExcelBPSDefaults(), enabled: false, platform: 'openai', priority: 50, load_factor: 1, concurrency: 3, base_rpm: 200, cost_multiplier: 0.07, group_ids: [], upgrade_enabled: false, upgrade_group_ids: [], successes_per_step: 20, upgrade_step: 1, max_concurrency: 100, cooldown_seconds: 60, revision: '' }
 beforeEach(() => {
  localStorage.clear(); setActivePinia(createPinia())
  vi.resetAllMocks(); vi.mocked(listAccounts).mockResolvedValue({ items: [], page: 1, page_size: 100, pages: 0, total: 0 }); vi.mocked(listQualityPlans).mockResolvedValue([]); state.auth = reactive({ user: { id: 1, role: 'admin' } })
@@ -41,6 +43,77 @@ beforeEach(() => {
  vi.mocked(getAll).mockResolvedValue([{ id: 5, name: 'OpenAI test', platform: 'openai', status: 'active' }, { id: 6, name: 'Anthropic test', platform: 'anthropic', status: 'active' }] as Group[])
 })
 describe('AutoConfigView', () => {
+ it('saves just the route, keeps unrelated unsaved edits, and uses the new revision on subsequent saves', async () => {
+  vi.mocked(getAutoConfig).mockResolvedValueOnce({ ...structuredClone(config), revision: 'initial' })
+  const rule = { enabled: false, threshold_mib: 64, account_ids: [] }
+  vi.mocked(apiClient.put).mockResolvedValueOnce({ data: { ...config, revision: 'saved', openai_large_request_routing: rule } })
+  const w = mount(AutoConfigView)
+  await flushPromises()
+  await w.get('[data-testid="successes_per_step"]').setValue('37')
+  await w.get('[data-testid="large-request-preset-64"]').trigger('click')
+  await w.get('[data-testid="large-request-save"]').trigger('click')
+  await flushPromises()
+  expect(apiClient.put).toHaveBeenCalledWith('/admin/account-ops/auto-config', { revision: 'initial', openai_large_request_routing: rule })
+  expect(saveAutoConfig).not.toHaveBeenCalled()
+  expect(w.text()).toContain('autoConfig.largeRequest.saved')
+  expect(w.get<HTMLInputElement>('[data-testid="successes_per_step"]').element.value).toBe('37')
+  await w.get('form').trigger('submit')
+  await flushPromises()
+  expect(vi.mocked(saveAutoConfig).mock.calls[0][0]).toMatchObject({ revision: 'saved', successes_per_step: 37, openai_large_request_routing: rule })
+  w.unmount()
+ })
+
+ it('configures large request routing independently, persists multiple targets and restores custom sizes', async () => {
+  vi.mocked(getAutoConfig).mockResolvedValueOnce({ ...structuredClone(config), openai_large_request_routing: undefined })
+  const w = mount(AutoConfigView)
+  await flushPromises()
+  const card = w.get('[data-testid="large-request-routing"]')
+  const input = card.get<HTMLInputElement>('[data-testid="large-request-threshold"]')
+  expect(input.element.value).toBe('32')
+  expect(card.get<HTMLInputElement>('[data-testid="large-request-enabled"]').element.checked).toBe(false)
+  await card.get('[data-testid="large-request-preset-64"]').trigger('click')
+  expect(input.element.value).toBe('64')
+  await card.get('[data-testid="large-request-enabled"]').setValue(true)
+  await w.get('form').trigger('submit')
+  expect(saveAutoConfig).not.toHaveBeenCalled()
+  expect(card.get('[role="alert"]').text()).toBe('autoConfig.largeRequest.choose')
+  vi.mocked(listAccounts).mockResolvedValueOnce({ items: [
+   { id: 12, name: 'First', platform: 'openai', type: 'apikey', status: 'active', schedulable: true },
+   { id: 19, name: 'Second', platform: 'openai', type: 'oauth', status: 'active', schedulable: true },
+   { id: 20, name: 'Other', platform: 'anthropic' },
+   { id: 21, name: 'Shadow', platform: 'openai', parent_account_id: 19 }
+  ] as any, page: 1, pages: 1, page_size: 20, total: 4 })
+  await card.get('[data-test="choose-accounts"]').trigger('click')
+  await flushPromises()
+  expect(listAccounts).toHaveBeenLastCalledWith(1, 20, { platform: 'openai', search: '', lite: 'true' }, expect.anything())
+  expect(card.findAll('[data-account-id]')).toHaveLength(2)
+  await card.get('[data-account-id="12"]').setValue(true)
+  await card.get('[data-account-id="19"]').setValue(true)
+  for (const invalid of ['', '0', '1.5', '4097']) {
+   await input.setValue(invalid)
+   await w.get('form').trigger('submit')
+   expect(saveAutoConfig).not.toHaveBeenCalled()
+  }
+  await input.setValue('47')
+  await w.get('form').trigger('submit')
+  await flushPromises()
+  const saved = vi.mocked(saveAutoConfig).mock.calls[0][0]
+  expect(saved.openai_large_request_routing).toEqual({ enabled: true, threshold_mib: 47, account_ids: [12, 19] })
+  expect(saved.openai_apikey_fallback).toEqual(config.openai_apikey_fallback)
+  w.unmount()
+  vi.mocked(getAutoConfig).mockResolvedValueOnce(saved)
+  const restored = mount(AutoConfigView)
+  await flushPromises()
+  const next = restored.get('[data-testid="large-request-routing"]')
+  expect(next.get<HTMLInputElement>('[data-testid="large-request-threshold"]').element.value).toBe('47')
+  expect(next.findAll('[data-selected-id]').map(b => b.attributes('data-selected-id'))).toEqual(['12', '19'])
+  await next.get('[data-testid="large-request-enabled"]').setValue(false)
+  await restored.get('form').trigger('submit')
+  await flushPromises()
+  expect(vi.mocked(saveAutoConfig).mock.calls[1][0].openai_large_request_routing).toEqual({ enabled: false, threshold_mib: 47, account_ids: [12, 19] })
+  restored.unmount()
+ })
+
  it('unifies fallback and new-account disposition while preserving independent settings', async () => {
   vi.mocked(listAccounts).mockResolvedValueOnce({ items: [{ id: 71, name: 'Fallback fixture', platform: 'openai', type: 'apikey', status: 'active', schedulable: false, parent_account_id: null }] as any, page: 1, page_size: 100, pages: 1, total: 1 })
   const w = mount(AutoConfigView); await flushPromises()

@@ -10,6 +10,7 @@ import type { OpenAIWSMode } from '@/utils/openaiWsMode'
 import type { OpenAIAPIKeyFallbackConfig, OpenAIAPIKeyFallbackStatus } from '@/utils/openaiAPIKeyFallback'
 export type OAuthInitialQualityRule = Pick<ScheduledTestPlan, 'model_id' | 'cron_expression' | 'enabled' | 'max_results' | 'pelican_config'>
 export interface AutoConfig {
+ openai_large_request_routing?: import('@/utils/openaiLargeRequestRouting').OpenAILargeRequestRouting
  auto_proxy_enabled?: boolean
  static_proxy_ids?: number[]
  json_import_auto_schedule?: Record<string, boolean>
@@ -48,6 +49,12 @@ export interface AutoConfig {
 }
 export async function getAutoConfig(): Promise<AutoConfig> { return (await apiClient.get('/admin/account-ops/auto-config')).data }
 export async function saveAutoConfig(config: AutoConfig): Promise<AutoConfig> { return (await apiClient.put('/admin/account-ops/auto-config', config)).data }
+
+export async function saveLargeRequestRouting(
+  routing: NonNullable<AutoConfig['openai_large_request_routing']>, revision: string
+): Promise<AutoConfig> {
+  return (await apiClient.put('/admin/account-ops/auto-config', { openai_large_request_routing: routing, revision })).data
+}
 
 // The handler merges omitted fields; revision CAS protects changes from other tabs.
 export async function saveOAuthProxyPool(ids: number[], revision: string): Promise<AutoConfig> {

@@ -1,4 +1,25 @@
 export default {
+  largeRequest: {
+    title: 'Large request routing',
+    save: 'Save routing settings',
+    saved: 'Large request routing saved.',
+    failed: 'Could not save. Check that the selected accounts still exist and try again.',
+    conflict: 'Settings changed in another window. Reload before editing again.',
+    unsupported: 'This server version does not support large request routing yet.',
+    enable: 'Enable large request routing',
+    hint: 'Route by complete body size after upload chunks are assembled. Applies to Responses, Chat Completions and Messages forwarded through OpenAI.',
+    threshold: 'Request body threshold (MiB)',
+    presets: 'Common thresholds',
+    targets: 'Target accounts (multi-select)',
+    search: 'Search by account name or ID, e.g. #323',
+    unavailable: 'Paused',
+    preview: 'Above {size} MiB, route and retry only among the {count} selected accounts. At or below this threshold, use normal scheduling.',
+    off: 'Off. Saving keeps the threshold and selection. All requests use normal scheduling.',
+    limits: 'This applies per request. Group, key, model, session and capacity limits still apply. Requests fail when all targets are unavailable. Gateway and upstream size limits still apply.',
+    invalidSize: 'Enter a whole number from 1 to 4096 MiB.',
+    choose: 'Select at least one target account to enable routing.',
+    invalidAccounts: 'Check the target accounts. Select up to 200 distinct accounts.'
+  },
   pool: {
  coverage: 'Valid weekly quota samples {count} / {total}; unknowns excluded from remaining averages', nextReset: 'Next estimated reset:',
  settings: 'Trigger and recovery settings', dispositionSettings: 'New-account disposition settings',
@@ -255,7 +276,7 @@ export default {
   "copyHint": "Copies models, schedule, actions and enabled state. The saved copy is independent of its source. Existing accounts, reauthorization and manual edits are unaffected."
 },
   "title": "Auto Configuration",
-  "description": "Manage BPS defaults, model pricing, new OAuth account initialization and concurrency upgrades.",
+  "description": "Manage large request routing, BPS defaults, model pricing, new OAuth account initialization and concurrency upgrades.",
   "modelBilling": {
     "groups": "Applicable groups (per rule)",
     "allGroups": "All groups (no selection includes requests without a group)",

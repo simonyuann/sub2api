@@ -1,4 +1,25 @@
 export default {
+  largeRequest: {
+    title: '大请求分流',
+    save: '保存分流配置',
+    saved: '大请求分流配置已保存。',
+    failed: '保存失败，请检查所选账号是否仍存在并重试。',
+    conflict: '其他管理员或窗口已更新配置，请刷新后重新选择。',
+    unsupported: '当前服务版本尚不支持大请求分流。',
+    enable: '启用大请求分流',
+    hint: '按完整请求体大小分流，分块上传按合并后的大小计算。适用于 Responses、Chat Completions 和经 OpenAI 转发的 Messages。',
+    threshold: '请求体阈值（MiB）',
+    presets: '常用阈值',
+    targets: '目标账号（可多选）',
+    search: '搜索账号名称或编号，如 #323',
+    unavailable: '暂停调度',
+    preview: '大于 {size} MiB 时，仅在所选的 {count} 个账号中调度和重试。小于或等于该值时沿用原调度。',
+    off: '当前关闭。保存后保留阈值和账号选择，所有请求沿用原调度。',
+    limits: '只影响本次请求。仍需符合分组、密钥、模型、会话和容量限制。所有目标都不可用时返回错误。分流不会提高网关或上游的请求体上限。',
+    invalidSize: '请填写 1 到 4096 之间的整数，单位为 MiB。',
+    choose: '启用前请至少选择一个目标账号。',
+    invalidAccounts: '请检查目标账号，最多可选 200 个不同的账号。'
+  },
   pool: {
  coverage: '有效周额度样本 {count} / {total}；未知不计入剩余均值', nextReset: '最近预计重置：',
  settings: '触发与恢复设置', dispositionSettings: '新号加入后的处置设置',
@@ -255,7 +276,7 @@ export default {
   "copyHint": "复制检测模型、计划、处置方式及启停状态。保存后与来源规则独立；已有账号、重新授权和手动编辑不受影响。"
 },
   "title": "自动配置",
-  "description": "统一管理 BPS 默认配置、模型计价、新 OAuth 账号初始化和并发升级。",
+  "description": "管理大请求分流、BPS 默认配置、模型计价、新 OAuth 账号初始化和并发升级。",
   "modelBilling": {
     "groups": "适用分组（每条规则独立）",
     "allGroups": "全部分组（不勾选即适用于全部，包括无分组请求）",
