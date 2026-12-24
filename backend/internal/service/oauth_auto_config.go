@@ -21,6 +21,8 @@ const AutoConfigConcurrencyExtraKey = "auto_config_concurrency"
 
 // Initial account fields, BPS defaults, model billing and concurrency upgrades are independent.
 type OAuthAutoConfig struct {
+	OpenAILargeRequestRouting OpenAILargeRequestRoutingConfig `json:"openai_large_request_routing"`
+
 	AutoProxyEnabled                               bool                         `json:"auto_proxy_enabled"`
 	StaticProxyIDs                                 []int64                      `json:"static_proxy_ids"`
 	JSONImportAutoSchedule                         map[string]bool              `json:"json_import_auto_schedule,omitempty"`
@@ -66,6 +68,17 @@ func (c *OAuthAutoConfig) UnmarshalJSON(data []byte) error {
 	if raw, exists := fields[OpenAIDisableSchedulingOn4297dThresholdExtraKey]; exists && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return errors.New("7d scheduling threshold must be a number")
 	}
+	if raw, exists := fields["openai_large_request_routing"]; exists {
+		var settings map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &settings); err != nil || settings == nil {
+			return errors.New("invalid large request routing settings")
+		}
+		for _, key := range []string{"threshold_mib", "enabled", "account_ids"} {
+			if bytes.Equal(bytes.TrimSpace(settings[key]), []byte("null")) {
+				return errors.New("large request routing settings cannot be null")
+			}
+		}
+	}
 	if raw, exists := fields["base_rpm"]; exists && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return errors.New("base RPM must be an integer")
 	}
@@ -74,9 +87,12 @@ func (c *OAuthAutoConfig) UnmarshalJSON(data []byte) error {
 
 func DefaultOAuthAutoConfig() OAuthAutoConfig {
 	wsMode, wsSSEAcceleration := OpenAIWSIngressModeCtxPool, false
-	return OAuthAutoConfig{APIKeyDisposition: DefaultOAuthAPIKeyDispositionConfig(), OpenAIAPIKeyFallback: DefaultOpenAIAPIKeyFallbackConfig(), OpenAIDisableSchedulingOn4297dThresholdPercent: DefaultOpenAIDisableSchedulingOn4297dThresholdPercent, DegradationAction: DefaultOAuthDegradationConfig(), OpenAIWSMode: &wsMode, OpenAIWSSSEAcceleration: &wsSSEAcceleration, OpenAITwoFAAdmission: DefaultOpenAITwoFAAdmissionConfig(), ModelMappings: defaultOAuthModelMappings(PlatformOpenAI), ModelBilling: DefaultModelBillingConfig(), ExcelBPS: DefaultExcelBPSDefaults(), Platform: PlatformOpenAI, Priority: 50, LoadFactor: 1, Concurrency: 3, BaseRPM: 200, CostMultiplier: 0.07, GroupIDs: []int64{}, UpgradeGroupIDs: []int64{}, SuccessesPerStep: 20, UpgradeStep: 1, MaxConcurrency: 100, CooldownSeconds: 60}
+	return OAuthAutoConfig{OpenAILargeRequestRouting: DefaultOpenAILargeRequestRoutingConfig(), APIKeyDisposition: DefaultOAuthAPIKeyDispositionConfig(), OpenAIAPIKeyFallback: DefaultOpenAIAPIKeyFallbackConfig(), OpenAIDisableSchedulingOn4297dThresholdPercent: DefaultOpenAIDisableSchedulingOn4297dThresholdPercent, DegradationAction: DefaultOAuthDegradationConfig(), OpenAIWSMode: &wsMode, OpenAIWSSSEAcceleration: &wsSSEAcceleration, OpenAITwoFAAdmission: DefaultOpenAITwoFAAdmissionConfig(), ModelMappings: defaultOAuthModelMappings(PlatformOpenAI), ModelBilling: DefaultModelBillingConfig(), ExcelBPS: DefaultExcelBPSDefaults(), Platform: PlatformOpenAI, Priority: 50, LoadFactor: 1, Concurrency: 3, BaseRPM: 200, CostMultiplier: 0.07, GroupIDs: []int64{}, UpgradeGroupIDs: []int64{}, SuccessesPerStep: 20, UpgradeStep: 1, MaxConcurrency: 100, CooldownSeconds: 60}
 }
 func ValidateOAuthAutoConfig(c OAuthAutoConfig) error {
+	if err := c.OpenAILargeRequestRouting.Validate(); err != nil {
+		return err
+	}
 	if err := validateInitialProxyPool(c); err != nil {
 		return err
 	}
@@ -334,6 +350,9 @@ func (s *AccountOpsService) SaveOAuthAutoConfig(ctx context.Context, c OAuthAuto
 			return c, infraerrors.BadRequest("OAUTH_INITIAL_PROXY_POOL_INVALID", err.Error())
 		}
 	}
+	if err := s.validateLargeRequestAccounts(ctx, c.OpenAILargeRequestRouting); err != nil {
+		return c, err
+	}
 	if err := s.validateOpenAIAPIKeyFallbackAccounts(ctx, c.OpenAIAPIKeyFallback); err != nil {
 		return c, err
 	}
@@ -423,6 +442,7 @@ func (s *AccountOpsService) SaveOAuthAutoConfig(ctx context.Context, c OAuthAuto
 		return c, err
 	}
 	s.autoConfig.Store(c)
+	s.publishLargeRequestRoute(c.OpenAILargeRequestRouting)
 	s.autoBlocked.Store(false)
 	return c, nil
 }
@@ -575,6 +595,9 @@ func (s *AccountOpsService) refreshAutoConfig(ctx context.Context) {
 	c, err := s.GetOAuthAutoConfig(ctx)
 	if err != nil {
 		c = DefaultOAuthAutoConfig()
+	} else {
+		// A transient read failure must not drop a previously published restriction.
+		s.publishLargeRequestRoute(c.OpenAILargeRequestRouting)
 	}
 	previous, _ := s.autoConfig.Load().(OAuthAutoConfig)
 	if previous.Revision != c.Revision && err == nil {
@@ -619,7 +642,6 @@ func (s *AccountOpsService) AutoConfigBlocked() bool { return s.autoBlocked.Load
 
 func (s *AccountOpsService) runAutoConfig(ctx context.Context) {
 	defer s.wg.Done()
-	s.refreshAutoConfig(ctx)
 	s.evaluateOAuthDegradation(ctx)
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()

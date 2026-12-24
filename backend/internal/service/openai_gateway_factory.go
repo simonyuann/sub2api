@@ -12,6 +12,7 @@ type OpenAIGatewayDependencies struct {
 	TimezoneProber   ProxyExitInfoProber
 	RegionalMetering *RegionalMetering
 	Accounts         AccountRepository
+	AccountOps       *AccountOpsService
 	Proxies          ProxyRepository
 	UsageLogs        UsageLogRepository
 	UsageBilling     UsageBillingRepository
@@ -53,6 +54,7 @@ func ProvideOpenAIGatewayService(d OpenAIGatewayDependencies) *OpenAIGatewayServ
 		func(s *OpenAIGatewayService) {
 			s.SetGroupAntiDistillationService(d.GroupProtection)
 			s.codexHarvest = d.Harvest
+			s.accountOps = d.AccountOps
 			s.requestTimezoneProber = d.TimezoneProber
 			s.safetyPromptStore = d.SafetyPromptStore
 		})

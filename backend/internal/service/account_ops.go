@@ -116,6 +116,7 @@ type AccountOpsService struct {
 	autoGroups         GroupRepository
 	autoAccounts       AccountConcurrencyRepository
 	autoConfig         atomic.Value
+	largeRequestRoute  atomic.Pointer[openAILargeRequestRoute]
 	autoBlocked        atomic.Bool
 	fallbackSharedJobs atomic.Bool
 	fallbackSLAReader  atomic.Value
@@ -222,6 +223,10 @@ func (s *AccountOpsService) start(runSharedJobs bool) {
 		s.startOAuth429Observations(ctx, repo)
 	}
 	s.fallbackSharedJobs.Store(runSharedJobs)
+	// Load routing before accepting traffic, including gateway-only replicas.
+	warmup, cancelWarmup := context.WithTimeout(ctx, 5*time.Second)
+	s.refreshAutoConfig(warmup)
+	cancelWarmup()
 	s.wg.Add(2)
 	go s.runAutoConfig(ctx)
 	go func() {

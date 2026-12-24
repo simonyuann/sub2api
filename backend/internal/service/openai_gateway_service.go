@@ -596,6 +596,7 @@ type OpenAIGatewayService struct {
 	concurrencyService     *ConcurrencyService
 	billingService         *BillingService
 	rateLimitService       *RateLimitService
+	accountOps             *AccountOpsService
 	billingCacheService    *BillingCacheService
 	userGroupRateResolver  *userGroupRateResolver
 	httpUpstream           HTTPUpstream

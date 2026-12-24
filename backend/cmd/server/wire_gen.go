@@ -172,6 +172,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		TimezoneProber:    proxyExitInfoProber,
 		RegionalMetering:  regionalMetering,
 		Accounts:          accountRepository,
+		AccountOps:        accountOpsService,
 		Proxies:           proxyRepository,
 		UsageLogs:         usageLogRepository,
 		UsageBilling:      usageBillingRepository,
