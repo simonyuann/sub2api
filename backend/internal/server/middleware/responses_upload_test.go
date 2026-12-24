@@ -294,6 +294,38 @@ func TestResponsesUploadLab(t *testing.T) {
 	}
 }
 
+func TestResponsesUploadCacheBoundaries(t *testing.T) {
+	cache := NewResponsesUpload(64 << 20)
+	defer func() {
+		if cache.timer != nil {
+			cache.timer.Stop()
+		}
+	}()
+	// Simulate existing usage without allocating gigabytes of test data.
+	cache.total = (2 << 30) - 1
+	k := blockKey{owner: 1, id: "last"}
+	if !cache.store(k, []byte{1}) || !cache.store(k, []byte{1}) {
+		t.Fatal("the last byte and a duplicate must fit")
+	}
+	if cache.store(blockKey{owner: 2, id: "extra"}, []byte{2}) || cache.total != 2<<30 {
+		t.Fatal("the 2 GiB limit must apply across keys")
+	}
+	cache.total = 1 << 30
+	cache.perKey[1] = (512 << 20) - 1
+	if !cache.store(blockKey{owner: 1, id: "end"}, []byte{2}) ||
+		cache.store(blockKey{owner: 1, id: "overflow"}, []byte{3}) ||
+		!cache.store(blockKey{owner: 2, id: "other"}, []byte{3}) {
+		t.Fatal("the 512 MiB limit must apply independently to each key")
+	}
+	for i := len(cache.blocks); i < 4095; i++ {
+		cache.blocks[blockKey{owner: 3, id: strconv.Itoa(i)}] = storedBlock{}
+	}
+	if !cache.store(blockKey{owner: 2, id: "4096"}, []byte{4}) ||
+		cache.store(blockKey{owner: 2, id: "4097"}, []byte{5}) {
+		t.Fatal("the block limit must remain 4096")
+	}
+}
+
 func TestResponsesUploadContentBlocks(t *testing.T) {
 	cache := NewResponsesUpload(64 << 20)
 	r, calls := uploadTestRouter(cache, 0)
@@ -326,8 +358,10 @@ func TestResponsesUploadContentBlocks(t *testing.T) {
 		b, _ := json.Marshal(invalid)
 		send("POST", uploadPath, "alpha", "application/json", b, 400)
 	}
-	cache.total = 1024 << 20
+	cache.total = 2 << 30
 	send("POST", uploadPath, "alpha", "application/json", raw, 507)
+	cache.total = 1 << 30
+	send("POST", uploadPath, "alpha", "application/json", raw, 200)
 	cache.total = 0
 	plan := func(key, expected string) string {
 		w := send("POST", uploadPath, key, "application/json", raw, 200)

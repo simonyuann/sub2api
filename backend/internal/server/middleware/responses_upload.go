@@ -22,6 +22,12 @@ const uploadType = "application/vnd.aihub.upload-ticket"
 const uploadPath = "/v1/sub2api/upload"
 const uploadBatchLimit = 8 << 20
 
+const (
+	uploadCacheBytes       int64 = 2 << 30
+	uploadCacheBytesPerKey       = 512 << 20
+	uploadCacheBlocks            = 4096
+)
+
 type blockKey struct {
 	owner int64
 	id    string
@@ -92,7 +98,7 @@ type ResponsesUpload struct {
 	blocks        map[blockKey]storedBlock
 	tickets       map[blockKey]uploadTicket
 	perKey        map[int64]int
-	total         int
+	total         int64
 	timer         *time.Timer
 	receivers     chan struct{}
 }
@@ -118,7 +124,7 @@ func (s *ResponsesUpload) expire() {
 	for k, b := range s.blocks {
 		if !now.Before(b.until) {
 			delete(s.blocks, k)
-			s.total -= len(b.data)
+			s.total -= int64(len(b.data))
 			s.perKey[k.owner] -= len(b.data)
 			if s.perKey[k.owner] == 0 {
 				delete(s.perKey, k.owner)
@@ -323,7 +329,9 @@ func (s *ResponsesUpload) Put(c *gin.Context) {
 }
 
 func (s *ResponsesUpload) fitsLocked(owner int64, size, count int) bool {
-	return s.total+size <= 1024<<20 && s.perKey[owner]+size <= 512<<20 && len(s.blocks)+count <= 4096
+	return s.total+int64(size) <= uploadCacheBytes &&
+		s.perKey[owner]+size <= uploadCacheBytesPerKey &&
+		len(s.blocks)+count <= uploadCacheBlocks
 }
 
 // Verified blocks remain available if a later socket read fails.
@@ -339,7 +347,7 @@ func (s *ResponsesUpload) store(k blockKey, data []byte) bool {
 		return false
 	}
 	s.blocks[k] = storedBlock{data, time.Now().Add(uploadTTL)}
-	s.total += len(data)
+	s.total += int64(len(data))
 	s.perKey[k.owner] += len(data)
 	s.scheduleLocked()
 	return true
