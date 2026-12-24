@@ -1,10 +1,10 @@
 <template>
   <fieldset :disabled="disabled" class="min-w-0 space-y-2">
     <legend class="input-label mb-0">
-      {{ t('apiKeyModelPolicy.allowedAccounts') }}
+      {{ label ?? t('apiKeyModelPolicy.allowedAccounts') }}
       <slot />
     </legend>
-    <p class="text-sm text-gray-500 dark:text-dark-300">{{ t('apiKeyModelPolicy.accountsHint') }}</p>
+    <p v-if="hint !== ''" class="text-sm text-gray-500 dark:text-dark-300">{{ hint ?? t('apiKeyModelPolicy.accountsHint') }}</p>
     <div class="flex flex-wrap items-center gap-3 text-sm">
       <button type="button" class="btn btn-secondary" data-test="choose-accounts" :aria-expanded="expanded" @click="expanded = !expanded">
         {{ t('apiKeyModelPolicy.chooseAccounts') }}
@@ -28,20 +28,21 @@
       </button>
     </div>
     <div v-if="expanded" class="space-y-2 text-sm">
-      <input v-model="search" type="search" class="input" :placeholder="t('apiKeyModelPolicy.accountSearch')"
-        :aria-label="t('apiKeyModelPolicy.accountSearch')" @keydown.enter.prevent />
+      <input v-model="search" type="search" class="input" :placeholder="searchLabel ?? t('apiKeyModelPolicy.accountSearch')"
+        :aria-label="searchLabel ?? t('apiKeyModelPolicy.accountSearch')" @keydown.enter.prevent />
       <p v-if="loading" role="status">{{ t('qualityOps.loading') }}</p>
       <p v-else-if="failed" role="alert" class="text-red-600">
         {{ t('apiKeyModelPolicy.accountsLoadFailed') }}
         <button type="button" class="underline" @click="loadPage(page)">{{ t('common.retry') }}</button>
       </p>
       <p v-else-if="!accounts.length" class="text-gray-500">{{ t('qualityOps.noMatchingAccounts') }}</p>
-      <div v-else class="grid max-h-52 gap-2 overflow-auto sm:grid-cols-2">
+      <div v-else class="grid max-h-52 gap-2 overflow-auto" :class="platform ? 'grid-cols-[repeat(auto-fit,minmax(min(100%,15rem),1fr))]' : 'sm:grid-cols-2'">
         <label v-for="account in accounts" :key="account.id" class="flex min-w-0 items-center gap-2">
           <input v-model="selected" type="checkbox" :value="account.id" :data-account-id="account.id"
             :disabled="selected.length >= maxAccounts && !selected.includes(account.id)" />
           <span class="min-w-0 truncate" :title="account.name">{{ account.name }}</span>
-          <span class="shrink-0 text-xs text-gray-500">#{{ account.id }} · {{ account.platform }}</span>
+          <span class="shrink-0 text-xs text-gray-500">#{{ account.id }} · {{ platform ? account.type : account.platform }}</span>
+          <slot name="status" :account="account" />
         </label>
       </div>
       <div v-if="pages > 1" class="flex items-center justify-end gap-3">
@@ -64,7 +65,14 @@ import { adminAPI } from '@/api/admin'
 import Icon from '@/components/icons/Icon.vue'
 import type { AccountListItem } from '@/types'
 
-defineProps<{ disabled: boolean }>()
+const props = defineProps<{
+  disabled: boolean
+  label?: string
+  hint?: string
+  searchLabel?: string
+  platform?: string
+  parentsOnly?: boolean
+}>()
 const selected = defineModel<number[]>({ required: true })
 const { t } = useI18n()
 const maxAccounts = 200
@@ -86,9 +94,12 @@ async function loadPage(target: number) {
   failed.value = false
   page.value = target
   try {
-    const result = await adminAPI.accounts.list(target, 20, { search: search.value.trim(), lite: 'true' }, { signal })
+    const filters = { search: search.value.trim(), lite: 'true', ...(props.platform ? { platform: props.platform } : {}) }
+    const result = await adminAPI.accounts.list(target, 20, filters, { signal })
     if (signal.aborted) return
-    accounts.value = result.items
+    accounts.value = result.items.filter(account =>
+      (!props.platform || account.platform === props.platform) && (!props.parentsOnly || account.parent_account_id == null)
+    )
     pages.value = result.pages
     for (const account of result.items) names.value.set(account.id, account.name)
   } catch {
