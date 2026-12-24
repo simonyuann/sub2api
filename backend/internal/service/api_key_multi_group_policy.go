@@ -126,7 +126,7 @@ func primaryOnlyGroupFromContext(ctx context.Context) (int64, bool) {
 
 func apiKeyAccountScopeRestricted(ctx context.Context) bool {
 	_, primaryOnly := primaryOnlyGroupFromContext(ctx)
-	return primaryOnly || len(apiKeyAccountIDs(ctx)) != 0
+	return primaryOnly || len(apiKeyAccountIDs(ctx)) != 0 || OpenAILargeRequestRouted(ctx)
 }
 
 func accountAllowedByAPIKeyGroup(ctx context.Context, account *Account) bool {
@@ -134,7 +134,7 @@ func accountAllowedByAPIKeyGroup(ctx context.Context, account *Account) bool {
 		return !apiKeyAccountScopeRestricted(ctx)
 	}
 	id, restricted := primaryOnlyGroupFromContext(ctx)
-	return (!restricted || slices.Contains(account.GroupIDs, id)) && apiKeyAllowsAccountID(ctx, account.ID)
+	return (!restricted || slices.Contains(account.GroupIDs, id)) && apiKeyAllowsAccountID(ctx, account.ID) && largeRequestAllowsAccount(ctx, account)
 }
 
 // simpleModeAccountScope preserves platform-wide legacy simple scheduling only

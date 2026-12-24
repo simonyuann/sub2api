@@ -1038,6 +1038,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// Get subscription info (may be nil)
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
+	if routed := h.gatewayService.WithOpenAILargeRequestRouting(c.Request.Context(), requestPlatform, len(sessionHashBody)); service.OpenAILargeRequestRouted(routed) {
+		c.Request = c.Request.WithContext(routed)
+		reqLog = reqLog.With(zap.Bool("large_request_routing", true), zap.Int("request_body_bytes", len(sessionHashBody)))
+	}
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
@@ -2013,6 +2017,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
+	ingressBodyBytes := len(body)
 	if !gjson.ValidBytes(body) {
 		logRequestBodyParseFailure(reqLog, body, nil)
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
@@ -2074,6 +2079,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
+	if routed := h.gatewayService.WithOpenAILargeRequestRouting(c.Request.Context(), requestPlatform, ingressBodyBytes); service.OpenAILargeRequestRouted(routed) {
+		c.Request = c.Request.WithContext(routed)
+		reqLog = reqLog.With(zap.Bool("large_request_routing", true), zap.Int("request_body_bytes", ingressBodyBytes))
+	}
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()

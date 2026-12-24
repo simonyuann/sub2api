@@ -72,6 +72,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		return
 	}
 
+	ingressBodyBytes := len(body)
 	if !gjson.ValidBytes(body) {
 		logRequestBodyParseFailure(reqLog, body, nil)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
@@ -144,6 +145,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
+	if routed := h.gatewayService.WithOpenAILargeRequestRouting(c.Request.Context(), requestPlatform, ingressBodyBytes); service.OpenAILargeRequestRouted(routed) {
+		c.Request = c.Request.WithContext(routed)
+		reqLog = reqLog.With(zap.Bool("large_request_routing", true), zap.Int("request_body_bytes", ingressBodyBytes))
+	}
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()

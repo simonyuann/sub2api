@@ -216,6 +216,11 @@ func classifyNoAccountErrorFromGin(
 	if c != nil && c.Request != nil {
 		ctx = c.Request.Context()
 	}
+	if service.OpenAILargeRequestRouted(ctx) {
+		// A model may still be available in the normal pool.
+		return noAccountErrorClassification{Status: http.StatusServiceUnavailable, ErrType: "api_error",
+			Code: "large_request_unavailable", Message: "No eligible upstream is available for this large request. Reduce the request size or retry later."}
+	}
 	classification := classifyNoAccountError(ctx, diag, apiKey, routingModel, displayModel, platform)
 	if classification.Diagnosis.Complete && c != nil {
 		d := classification.Diagnosis
