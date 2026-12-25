@@ -8,35 +8,36 @@ import (
 // The production composition root attaches optional services before starting
 // the harvest loop; no post-construction setter races with startup.
 type OpenAIGatewayDependencies struct {
-	GroupProtection  *GroupAntiDistillationService
-	TimezoneProber   ProxyExitInfoProber
-	RegionalMetering *RegionalMetering
-	Accounts         AccountRepository
-	AccountOps       *AccountOpsService
-	Proxies          ProxyRepository
-	UsageLogs        UsageLogRepository
-	UsageBilling     UsageBillingRepository
-	Users            UserRepository
-	Subscriptions    UserSubscriptionRepository
-	GroupRates       UserGroupRateRepository
-	Cache            GatewayCache
-	Config           *config.Config
-	Scheduler        *SchedulerSnapshotService
-	Concurrency      *ConcurrencyService
-	Billing          *BillingService
-	RateLimit        *RateLimitService
-	BillingCache     *BillingCacheService
-	Upstream         HTTPUpstream
-	Deferred         *DeferredService
-	OpenAITokens     *OpenAITokenProvider
-	GrokTokens       *GrokTokenProvider
-	Pricing          *ModelPricingResolver
-	Channels         *ChannelService
-	BalanceNotify    *BalanceNotifyService
-	Settings         *SettingService
-	Quotas           UserPlatformQuotaRepository
-	RPMCache         RPMCache
-	Harvest          *CodexHarvestService
+	GroupProtection   *GroupAntiDistillationService
+	AccountProtection *AccountAntiDistillationService
+	TimezoneProber    ProxyExitInfoProber
+	RegionalMetering  *RegionalMetering
+	Accounts          AccountRepository
+	AccountOps        *AccountOpsService
+	Proxies           ProxyRepository
+	UsageLogs         UsageLogRepository
+	UsageBilling      UsageBillingRepository
+	Users             UserRepository
+	Subscriptions     UserSubscriptionRepository
+	GroupRates        UserGroupRateRepository
+	Cache             GatewayCache
+	Config            *config.Config
+	Scheduler         *SchedulerSnapshotService
+	Concurrency       *ConcurrencyService
+	Billing           *BillingService
+	RateLimit         *RateLimitService
+	BillingCache      *BillingCacheService
+	Upstream          HTTPUpstream
+	Deferred          *DeferredService
+	OpenAITokens      *OpenAITokenProvider
+	GrokTokens        *GrokTokenProvider
+	Pricing           *ModelPricingResolver
+	Channels          *ChannelService
+	BalanceNotify     *BalanceNotifyService
+	Settings          *SettingService
+	Quotas            UserPlatformQuotaRepository
+	RPMCache          RPMCache
+	Harvest           *CodexHarvestService
 
 	SafetyPromptStore *SafetyPromptStore
 }
@@ -53,6 +54,7 @@ func ProvideOpenAIGatewayService(d OpenAIGatewayDependencies) *OpenAIGatewayServ
 		WithRegionalMetering(d.RegionalMetering),
 		func(s *OpenAIGatewayService) {
 			s.SetGroupAntiDistillationService(d.GroupProtection)
+			s.SetAccountAntiDistillationService(d.AccountProtection)
 			s.codexHarvest = d.Harvest
 			s.accountOps = d.AccountOps
 			s.requestTimezoneProber = d.TimezoneProber

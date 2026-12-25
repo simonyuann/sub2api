@@ -1066,6 +1066,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			}
 			return failure
 		}
+		if _, canFallback := s.canFallbackOpenAIWSIngressHandshakeToHTTP(ctx, account, capturedSessionModel, requestPreviousResponseID, false, false, dialErr); canFallback {
+			s.markOpenAIWSIngressHandshakeCooldown(account.ID, statusCode)
+			return errOpenAIWSIngressFallbackToHTTPBridge
+		}
 		return s.mapOpenAIWSPassthroughDialError(err, statusCode, handshakeHeaders)
 	}
 	defer func() {
@@ -1079,6 +1083,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		statusCode,
 		openAIWSHeaderValueForLog(handshakeHeaders, "x-request-id"),
 	)
+	s.clearOpenAIWSIngressHandshakeCooldown(account.ID)
 
 	upstreamFrameConn, ok := upstreamConn.(openaiwsv2.FrameConn)
 	if !ok {
@@ -1641,6 +1646,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					Usage: OpenAIUsage{
 						InputTokens:                 turn.Usage.InputTokens,
 						ImageInputTokens:            turn.Usage.ImageInputTokens,
+						ImageCacheReadTokens:        turn.Usage.ImageCacheReadTokens,
+						AudioInputTokens:            turn.Usage.AudioInputTokens,
+						AudioCacheReadTokens:        turn.Usage.AudioCacheReadTokens,
+						audioCacheReadTokensPresent: turn.Usage.AudioCacheReadKnown,
+						AudioOutputTokens:           turn.Usage.AudioOutputTokens,
 						OutputTokens:                turn.Usage.OutputTokens,
 						CacheCreationInputTokens:    turn.Usage.CacheCreationInputTokens,
 						CacheCreation30mInputTokens: turn.Usage.CacheCreation30mInputTokens,
@@ -1767,6 +1777,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					modelUnavailable.Store(true)
 				}
 				if eventType != "error" && eventType != "response.failed" {
+					if eventType == "response.incomplete" {
+						MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payload, "")
+					}
 					return nil
 				}
 				if markOpenAIWSV2PassthroughCyberPolicy(c, payload) {
@@ -1834,7 +1847,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		requestModel, upstreamModel := usageMeta.turnModels(turn.RequestModel)
 		unfinishedResult = &OpenAIForwardResult{
 			RequestID: turn.RequestID, Usage: OpenAIUsage{
-				InputTokens: turn.Usage.InputTokens, ImageInputTokens: turn.Usage.ImageInputTokens,
+				InputTokens: turn.Usage.InputTokens, ImageInputTokens: turn.Usage.ImageInputTokens, ImageCacheReadTokens: turn.Usage.ImageCacheReadTokens,
+				AudioInputTokens: turn.Usage.AudioInputTokens, AudioCacheReadTokens: turn.Usage.AudioCacheReadTokens, audioCacheReadTokensPresent: turn.Usage.AudioCacheReadKnown, AudioOutputTokens: turn.Usage.AudioOutputTokens,
 				OutputTokens: turn.Usage.OutputTokens, CacheCreationInputTokens: turn.Usage.CacheCreationInputTokens,
 				CacheCreation30mInputTokens: turn.Usage.CacheCreation30mInputTokens,
 				CacheCreation12hInputTokens: turn.Usage.CacheCreation12hInputTokens,
@@ -1870,8 +1884,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	result := &OpenAIForwardResult{
 		RequestID: relayResult.RequestID,
 		Usage: OpenAIUsage{
-			InputTokens:                 relayResult.Usage.InputTokens,
-			ImageInputTokens:            relayResult.Usage.ImageInputTokens,
+			InputTokens:      relayResult.Usage.InputTokens,
+			ImageInputTokens: relayResult.Usage.ImageInputTokens, ImageCacheReadTokens: relayResult.Usage.ImageCacheReadTokens,
+			AudioInputTokens: relayResult.Usage.AudioInputTokens, AudioCacheReadTokens: relayResult.Usage.AudioCacheReadTokens, audioCacheReadTokensPresent: relayResult.Usage.AudioCacheReadKnown, AudioOutputTokens: relayResult.Usage.AudioOutputTokens,
 			OutputTokens:                relayResult.Usage.OutputTokens,
 			CacheCreationInputTokens:    relayResult.Usage.CacheCreationInputTokens,
 			CacheCreation30mInputTokens: relayResult.Usage.CacheCreation30mInputTokens,
@@ -2032,7 +2047,11 @@ func openAIWSPassthroughRelayClientClose(exit openaiwsv2.RelayExit, completedTur
 func markOpenAIWSV2PassthroughCyberPolicy(c *gin.Context, payload []byte) bool {
 	usage := OpenAIUsage{}
 	parseOpenAIWSResponseUsageFromCompletedEvent(payload, &usage)
-	return markOpenAICyberPolicyEvent(c, payload, http.StatusOK, &usage)
+	if markOpenAICyberPolicyEvent(c, payload, http.StatusOK, &usage) {
+		return true
+	}
+	MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payload, "")
+	return false
 }
 
 func (s *OpenAIGatewayService) mapOpenAIWSPassthroughDialError(

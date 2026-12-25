@@ -3,6 +3,7 @@ import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { usdCnyRate } from '@/utils/format'
 import type { AdminGroup } from '@/types'
 import GroupsView from '@/views/admin/GroupsView.vue'
 import { adminAPI } from '@/api/admin'
@@ -99,6 +100,7 @@ const sourceGroup: AdminGroup = {
   image_price_1k: null,
   image_price_2k: null,
   image_price_4k: null,
+  image_price_8k: null,
   video_rate_independent: false,
   video_rate_multiplier: 1,
   video_price_480p: null,
@@ -179,6 +181,7 @@ function mountView() {
 
 describe('GroupsView duplicate action', () => {
   beforeEach(() => {
+    usdCnyRate.value = 7
     setActivePinia(createPinia())
     authState.isSimpleMode = false
     localStorage.clear()
@@ -217,6 +220,7 @@ describe('GroupsView duplicate action', () => {
   })
 
   afterEach(() => {
+    usdCnyRate.value = 0
     vi.restoreAllMocks()
   })
 
@@ -344,6 +348,54 @@ describe('GroupsView duplicate action', () => {
     return { wrapper, form: wrapper.get('#edit-group-form') }
   }
 
+  it('creates a group using only the selected rules and blocks an empty enabled list', async () => {
+    const create = vi.mocked(adminAPI.groups.create)
+    create.mockClear()
+    getModelAllowlistCandidates.mockResolvedValue(['astra', 'luna-chat', 'luna-next'])
+    const { wrapper, form } = await openCreate()
+    try {
+      await flushPromises()
+      await form.get('[data-tour="group-form-name"]').setValue('Public models')
+      await form.get('[aria-label="admin.groups.modelAllowlist.title"]').trigger('click')
+      await form.findAll('button').find(button => button.text() === 'admin.groups.modelAllowlist.clearAll')!.trigger('click')
+      await form.trigger('submit')
+      await flushPromises()
+      expect(create).not.toHaveBeenCalled()
+      expect(showError).toHaveBeenCalledWith('admin.groups.modelAllowlist.emptySelectionError')
+      const entry = form.get('[aria-label="admin.groups.modelAllowlist.customPlaceholder"]')
+      await entry.setValue('luna-*')
+      await entry.trigger('keydown.enter')
+      await form.trigger('submit')
+      await flushPromises()
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(create.mock.lastCall![0].model_allowlist).toEqual({ enabled: true, models: ['luna-*'] })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('preserves and edits the saved policy when group candidates fail to load', async () => {
+    getModelAllowlistCandidates.mockRejectedValue(new Error('candidate list unavailable'))
+    const { wrapper, form } = await openEdit({
+      ...sourceGroup, model_allowlist: { enabled: true, models: ['astra', 'luna-*'] },
+    })
+    try {
+      expect(form.text()).toContain('admin.groups.modelAllowlist.unavailable')
+      const search = form.get('[aria-label="admin.groups.modelAllowlist.search"]')
+      await search.setValue('LUNA')
+      const enter = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' })
+      expect(search.element.dispatchEvent(enter)).toBe(false)
+      await form.findAll('button').find(button => button.text() === 'admin.groups.modelAllowlist.clearAll')!.trigger('click')
+      await form.trigger('submit')
+      await flushPromises()
+      expect(updateGroup).toHaveBeenCalledWith(42, expect.objectContaining({
+        model_allowlist: { enabled: true, models: ['astra'] },
+      }))
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('creates DeepSeek tool overrides in billing units only for the selected platform', async () => {
     const { wrapper, form, platform } = await openCreate()
     const toolInputs = () => form.findAll<HTMLInputElement>('input[name^="deepseek-tools-"]')
@@ -368,6 +420,18 @@ describe('GroupsView duplicate action', () => {
       [['deepseek-tools-search'], 2 / 1000], [['deepseek-tools-fetch'], 0],
     ])
     expect(payload.model_pricing?.every(entry => entry.platform === 'deepseek' && entry.billing_mode === 'per_request')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('edits 8K image prices in CNY and saves the original catalog units', async () => {
+    const { wrapper, form } = await openEdit({ ...sourceGroup, platform: 'gemini', image_price_8k: 0.25 })
+    const row = form.findAll('label').find(label => label.text().includes('8K (¥)'))
+    expect(row).toBeDefined()
+    const input = row!.element.parentElement!.querySelector('input')!
+    expect(Number(input.value)).toBe(1.75)
+    await form.trigger('submit')
+    await flushPromises()
+    expect(updateGroup).toHaveBeenCalledWith(42, expect.objectContaining({ image_price_8k: 0.25 }))
     wrapper.unmount()
   })
 
