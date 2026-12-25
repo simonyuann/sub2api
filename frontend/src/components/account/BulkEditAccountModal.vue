@@ -1455,6 +1455,21 @@
         </div>
       </div>
 
+      <OpenAIRequestBodyLimitField
+        v-if="allOpenAIPassthroughCapable"
+        v-model="openAIRequestBodyLimit"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+        :disabled="!enableOpenAIRequestBodyLimit"
+      >
+        <input
+          id="bulk-edit-openai-body-limit-enabled"
+          v-model="enableOpenAIRequestBodyLimit"
+          :aria-label="t('admin.accounts.openai.requestBodyLimit')"
+          type="checkbox"
+          class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+        />
+      </OpenAIRequestBodyLimitField>
+
       <!-- OpenAI Compact mode -->
       <div v-if="allOpenAIPassthroughCapable" class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3 flex items-center justify-between">
@@ -1741,6 +1756,8 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import AccountUpstreamChannelBinding from './AccountUpstreamChannelBinding.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Select from '@/components/common/Select.vue'
+import OpenAIRequestBodyLimitField from '@/components/account/OpenAIRequestBodyLimitField.vue'
+import { validOpenAIRequestBodyLimit } from '@/utils/openaiRequestBodyLimit'
 import CodexVideoReadSettings from '@/components/account/CodexVideoReadSettings.vue'
 import { type VideoReadMode, writeVideoReadMode } from '@/utils/codexVideoRead'
 import ProxySelector from '@/components/common/ProxySelector.vue'
@@ -1972,6 +1989,9 @@ const enableOpenAIAPIKeyWSMode = ref(false)
 const enableUpstreamBillingAutoProbe = ref(false)
 const enableCodexCLIOnly = ref(false)
 const enableCodexCLIOnlyAppServer = ref(false)
+const enableOpenAIRequestBodyLimit = ref(false)
+const openAIRequestBodyLimit = ref<number | ''>(0)
+const applyOpenAIRequestBodyLimit = computed(() => allOpenAIPassthroughCapable.value && enableOpenAIRequestBodyLimit.value)
 const enableOpenAICompactMode = ref(false)
 const enableOpenAICompactModelMapping = ref(false)
 const enableRpmLimit = ref(false)
@@ -2539,6 +2559,10 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     extra.codex_fingerprint_mode = codexFingerprintMode.value
   }
 
+  if (applyOpenAIRequestBodyLimit.value) {
+    ensureExtra().openai_request_body_limit_mib = openAIRequestBodyLimit.value
+  }
+
   if (enableOpenAICompactMode.value) {
     const extra = ensureExtra()
     extra.openai_compact_mode = openAICompactMode.value
@@ -2661,6 +2685,11 @@ const handleSubmit = async (approvedClearContext?: string) => {
     return
   }
 
+  if (applyOpenAIRequestBodyLimit.value && !validOpenAIRequestBodyLimit(openAIRequestBodyLimit.value)) {
+    appStore.showError(t('admin.accounts.openai.requestBodyLimitInvalid'))
+    return
+  }
+
   const hasAnyFieldEnabled =
     enableBaseUrl.value ||
     (enableExcelBPS.value && allOpenAIOAuthOnly.value) ||
@@ -2692,6 +2721,7 @@ const handleSubmit = async (approvedClearContext?: string) => {
     enableCodexCLIOnlyAppServer.value ||
     (showVideoSettings.value && (applyVideoBridge.value || applyVideoAudio.value)) ||
     enableCodexFingerprintMode.value ||
+    applyOpenAIRequestBodyLimit.value ||
     enableOpenAICompactMode.value ||
     enableOpenAICompactModelMapping.value ||
     enableRpmLimit.value ||
@@ -2897,6 +2927,8 @@ watch(
       videoAudio.value = false
       enableCodexFingerprintMode.value = false
       codexFingerprintMode.value = 'off'
+      enableOpenAIRequestBodyLimit.value = false
+      openAIRequestBodyLimit.value = 0
       enableOpenAICompactMode.value = false
       enableOpenAICompactModelMapping.value = false
       enableRpmLimit.value = false

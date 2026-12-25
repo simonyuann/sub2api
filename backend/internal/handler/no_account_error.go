@@ -216,6 +216,10 @@ func classifyNoAccountErrorFromGin(
 	if c != nil && c.Request != nil {
 		ctx = c.Request.Context()
 	}
+	if service.OpenAIAllAccountsOverBodyLimit(ctx) {
+		return noAccountErrorClassification{Status: http.StatusRequestEntityTooLarge, ErrType: "invalid_request_error",
+			Code: service.OpenAIAccountBodyLimitCode, Message: service.OpenAIAccountBodyLimitMessage}
+	}
 	if service.OpenAILargeRequestRouted(ctx) {
 		// A model may still be available in the normal pool.
 		return noAccountErrorClassification{Status: http.StatusServiceUnavailable, ErrType: "api_error",

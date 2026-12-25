@@ -52,3 +52,9 @@ func TestCompactionSchedulingSnapshotHonorsForceOff(t *testing.T) {
 	require.False(t, snapshot.AllowsOpenAICompact())
 	require.True(t, snapshot.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityResponsesCompact))
 }
+
+func TestOpenAIAccountBodyLimitSnapshot(t *testing.T) {
+	full := service.Account{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Extra: map[string]any{service.OpenAIRequestBodyLimitMiBKey: float64(64)}}
+	snapshot := buildSchedulerMetadataAccount(full)
+	require.Equal(t, float64(64), snapshot.Extra[service.OpenAIRequestBodyLimitMiBKey])
+}

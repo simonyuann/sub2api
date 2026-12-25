@@ -3571,6 +3571,7 @@
       </div>
 
       <OpenAIRequestTimezoneField v-if="form.platform === 'openai'" v-model="openAIRequestTimezone" />
+      <OpenAIRequestBodyLimitField v-if="form.platform === 'openai'" v-model="openAIRequestBodyLimit" />
       <ExtraImageModelsField
         v-if="form.platform === 'openai' && form.type === 'apikey'"
         v-model:models="extraImageModels"
@@ -4621,6 +4622,8 @@ import QwenPlatformNotice from '@/components/common/QwenPlatformNotice.vue'
 import QwenCacheSettings from './QwenCacheSettings.vue'
 import { applyQwenCacheSettings } from './qwenCacheSettings'
 import OpenAIRequestTimezoneField from '@/components/account/OpenAIRequestTimezoneField.vue'
+import OpenAIRequestBodyLimitField from '@/components/account/OpenAIRequestBodyLimitField.vue'
+import { validOpenAIRequestBodyLimit } from '@/utils/openaiRequestBodyLimit'
 import ExtraImageModelsField from '@/components/account/ExtraImageModelsField.vue'
 import { parseExtraImageModels } from '@/utils/extraImageModels'
 import { DEFAULT_ACCOUNT_COST_MULTIPLIER, isValidAccountCostMultiplier } from '@/utils/accountCost'
@@ -5403,6 +5406,7 @@ const interceptWarmupRequests = ref(false)
 const autoPauseOnExpired = ref(true)
 const copilotSDKEnabled = ref(false)
 const openAIRequestTimezone = ref('Asia/Singapore')
+const openAIRequestBodyLimit = ref<number | ''>(0)
 const extraImageModels = ref('')
 const extraImageModelPrefixes = ref('')
 const openaiPassthroughEnabled = ref(false)
@@ -6501,6 +6505,7 @@ const resetForm = () => {
   twoFABusy.value = false
   form.name = ''
   openAIRequestTimezone.value = 'Asia/Singapore'
+  openAIRequestBodyLimit.value = 0
   extraImageModels.value = ''
   extraImageModelPrefixes.value = ''
   form.notes = ''
@@ -6660,6 +6665,7 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
 
   const extra: Record<string, unknown> = { ...(base || {}) }
   extra.openai_request_timezone = openAIRequestTimezone.value
+  if (openAIRequestBodyLimit.value) extra.openai_request_body_limit_mib = openAIRequestBodyLimit.value
   if (form.type === 'apikey') {
     extra.extra_image_models = parseExtraImageModels(extraImageModels.value)
     extra.extra_image_model_prefixes = parseExtraImageModels(extraImageModelPrefixes.value)
@@ -6937,6 +6943,10 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
 }
 
 const handleSubmit = async () => {
+  if (form.platform === 'openai' && !validOpenAIRequestBodyLimit(openAIRequestBodyLimit.value)) {
+    appStore.showError(t('admin.accounts.openai.requestBodyLimitInvalid'))
+    return
+  }
   if (form.platform === 'gateway') {
     await createAccountAndFinish('gateway', 'gateway', {
       upstream_kind: gatewayKind.value,

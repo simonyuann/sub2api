@@ -146,6 +146,30 @@ describe('BulkEditAccountModal', () => {
     } as any)
   })
 
+  it.each([0, 64])('submits only the checked OpenAI body limit of %i MiB', async (size) => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth', 'apikey'] })
+    const input = wrapper.get('[data-testid="openai-request-body-limit"]')
+    expect(input.attributes('disabled')).toBeDefined()
+    await wrapper.get('#bulk-edit-openai-body-limit-enabled').setValue(true)
+    await input.setValue(String(size))
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: { openai_request_body_limit_mib: size }
+    })
+  })
+
+  it('hides the body limit for mixed platforms and rejects a fractional bulk value', async () => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai', 'anthropic'] })
+    expect(wrapper.find('#bulk-edit-openai-body-limit-enabled').exists()).toBe(false)
+    await wrapper.setProps({ selectedPlatforms: ['openai'] })
+    await wrapper.get('#bulk-edit-openai-body-limit-enabled').setValue(true)
+    await wrapper.get('[data-testid="openai-request-body-limit"]').setValue('64.5')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+  })
+
   describe('Excel / BPS bulk settings', () => {
     const oauthProps = { selectedPlatforms: ['openai'], selectedTypes: ['oauth'] }
     const defaultExtra = {

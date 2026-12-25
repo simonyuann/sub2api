@@ -1038,8 +1038,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// Get subscription info (may be nil)
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
-	if routed := h.gatewayService.WithOpenAILargeRequestRouting(c.Request.Context(), requestPlatform, len(sessionHashBody)); service.OpenAILargeRequestRouted(routed) {
-		c.Request = c.Request.WithContext(routed)
+	routed := h.gatewayService.WithOpenAIHTTPBodyRouting(c.Request.Context(), requestPlatform, len(sessionHashBody))
+	c.Request = c.Request.WithContext(routed)
+	if service.OpenAILargeRequestRouted(routed) {
 		reqLog = reqLog.With(zap.Bool("large_request_routing", true), zap.Int("request_body_bytes", len(sessionHashBody)))
 	}
 
@@ -2079,8 +2080,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
-	if routed := h.gatewayService.WithOpenAILargeRequestRouting(c.Request.Context(), requestPlatform, ingressBodyBytes); service.OpenAILargeRequestRouted(routed) {
-		c.Request = c.Request.WithContext(routed)
+	routed := h.gatewayService.WithOpenAIHTTPBodyRouting(c.Request.Context(), requestPlatform, ingressBodyBytes)
+	c.Request = c.Request.WithContext(routed)
+	if service.OpenAILargeRequestRouted(routed) {
 		reqLog = reqLog.With(zap.Bool("large_request_routing", true), zap.Int("request_body_bytes", ingressBodyBytes))
 	}
 
@@ -2577,6 +2579,10 @@ func (h *OpenAIGatewayHandler) anthropicStreamingAwareError(c *gin.Context, stat
 
 // handleAnthropicFailoverExhausted maps upstream failover errors to Anthropic format.
 func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
+	if failoverErr != nil && failoverErr.Reason == service.OpenAIAccountBodyLimitCode {
+		h.anthropicStreamingAwareError(c, http.StatusRequestEntityTooLarge, "invalid_request_error", service.OpenAIAccountBodyLimitMessage, streamStarted)
+		return
+	}
 	if failoverErr != nil {
 		applyRateLimitRetryAfter(c, failoverErr, h.cfg)
 	}
@@ -5386,6 +5392,10 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		copyForkCapacityRetryAfter(c, failoverErr.ResponseHeaders, service.DownstreamRetryAfterMaxSeconds(h.cfg))
 	case failoverErr.RequestScopedTransient:
 		copyForkRetryAfter(c, failoverErr.ResponseHeaders)
+	}
+	if failoverErr.Reason == service.OpenAIAccountBodyLimitCode {
+		h.handleStreamingAwareErrorWithCode(c, http.StatusRequestEntityTooLarge, "invalid_request_error", service.OpenAIAccountBodyLimitCode, service.OpenAIAccountBodyLimitMessage, streamStarted, false)
+		return
 	}
 	// Local BPS image admission rejection: nothing reached the upstream, so
 	// keep the fixed code and message of the image relay limit.

@@ -527,6 +527,9 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	if err := ValidateAccountProbePenaltyExtra(accountExtra); err != nil {
 		return nil, err
 	}
+	if err := validateOpenAIRequestBodyLimit(input.Platform, accountExtra); err != nil {
+		return nil, err
+	}
 	if err := ValidateOpenAIRequestTimezoneExtra(input.Platform, accountExtra); err != nil {
 		return nil, err
 	}
@@ -914,6 +917,15 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		normalizedExtra, err = normalizeOpenAIAutoResetCreditExtra(account.Platform, effectiveType, account.IsShadow(), normalizedExtra)
 		if err != nil {
 			return nil, err
+		}
+		if err := validateOpenAIRequestBodyLimit(account.Platform, normalizedExtra); err != nil {
+			return nil, err
+		}
+		// Older editors omit the field. Only an explicit zero removes a limit.
+		if _, supplied := input.Extra[OpenAIRequestBodyLimitMiBKey]; !supplied && account.IsOpenAI() {
+			if limit, ok := account.Extra[OpenAIRequestBodyLimitMiBKey]; ok {
+				normalizedExtra[OpenAIRequestBodyLimitMiBKey] = limit
+			}
 		}
 		if err := ValidateOpenAIRequestTimezoneExtra(account.Platform, normalizedExtra); err != nil {
 			return nil, err
@@ -1381,6 +1393,18 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	}
 	if err := ValidateAccountProbePenaltyExtra(updates); err != nil {
 		return err
+	}
+	if _, supplied := updates[OpenAIRequestBodyLimitMiBKey]; supplied {
+		account, err := s.accountRepo.GetByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		if account == nil {
+			return ErrAccountNotFound
+		}
+		if err := validateOpenAIRequestBodyLimit(account.Platform, updates); err != nil {
+			return err
+		}
 	}
 	if hasExcelBPSProxyUpdates(updates) {
 		account, err := s.accountRepo.GetByID(ctx, id)

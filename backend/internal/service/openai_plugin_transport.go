@@ -83,6 +83,9 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 		return nil, context.Cause(phaseGuard.ctx)
 	}
 	request, safetyInfo := s.applySafetyPromptToRequest(request, account)
+	if err := checkOpenAIOutboundBody(request, account); err != nil {
+		return nil, err
+	}
 	defer func() {
 		if result != nil {
 			result = s.wrapSafetyPromptResponse(result, safetyInfo)

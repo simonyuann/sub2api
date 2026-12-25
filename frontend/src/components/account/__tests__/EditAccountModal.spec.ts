@@ -2183,6 +2183,23 @@ describe('EditAccountModal', () => {
     })
   })
 
+  it.each([0, 128])('loads and edits a request body limit to %i MiB without losing other settings', async (size) => {
+    const account = buildAccount()
+    account.extra = { openai_request_body_limit_mib: 64, openai_compact_mode: 'force_on' }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const input = wrapper.get<HTMLInputElement>('[data-testid="openai-request-body-limit"]')
+    expect(input.element.value).toBe('64')
+    await input.setValue(String(size))
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({
+      openai_request_body_limit_mib: size,
+      openai_compact_mode: 'force_on'
+    })
+  })
+
   it('submits OpenAI compact mode and compact-only model mapping', async () => {
     const account = buildAccount()
     account.extra = {

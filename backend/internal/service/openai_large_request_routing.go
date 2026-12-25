@@ -112,5 +112,7 @@ func largeRequestAllowsAccount(ctx context.Context, account *Account) bool {
 // Ordinary stickiness is a preference. Leave it intact for the next small
 // request. Explicit strict-affinity groups still require their atomic claim.
 func (s *OpenAIGatewayService) preserveLargeRequestSticky(ctx context.Context, groupID *int64) bool {
-	return OpenAILargeRequestRouted(ctx) && !s.strictOpenAISessionAffinity(groupID, PlatformOpenAI, "")
+	body, _ := ctx.Value(openAIHTTPBodyKey{}).(*openAIHTTPBody)
+	preserve := OpenAILargeRequestRouted(ctx) || (body != nil && body.preserveSticky.Load())
+	return preserve && !s.strictOpenAISessionAffinity(groupID, PlatformOpenAI, "")
 }

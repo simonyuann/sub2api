@@ -1499,6 +1499,20 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_request_compression).toBe(true)
   })
 
+  it('saves a configurable OpenAI body limit at creation', async () => {
+    importCodexSessionMock.mockClear()
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    const input = wrapper.get<HTMLInputElement>('[data-testid="openai-request-body-limit"]')
+    expect(input.element.value).toBe('0')
+    await input.setValue('64')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Limited')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await wrapper.get('[data-testid="import-codex-session"]').trigger('click')
+    await flushPromises()
+    expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.openai_request_body_limit_mib).toBe(64)
+  })
+
   it.each(['pat', 'agent_identity'])('video_read ignores direct OAuth settings on %s import', async (method) => {
     const wrapper = await prepareWSAcceleration(0)
     await wrapper.getComponent('[data-testid="create-codex-video-read-bridge-select"]').vm.$emit('update:modelValue', 'enabled')

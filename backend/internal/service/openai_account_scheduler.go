@@ -2585,6 +2585,9 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if vetoed, reason := openAIProfitControlVetoReason(ctx, account); vetoed {
 		return false, reason
 	}
+	if !openAIAccountBodyFits(ctx, account) {
+		return false, OpenAIAccountBodyLimitCode
+	}
 	return true, ""
 }
 

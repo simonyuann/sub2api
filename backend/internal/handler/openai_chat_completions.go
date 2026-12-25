@@ -145,8 +145,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
-	if routed := h.gatewayService.WithOpenAILargeRequestRouting(c.Request.Context(), requestPlatform, ingressBodyBytes); service.OpenAILargeRequestRouted(routed) {
-		c.Request = c.Request.WithContext(routed)
+	routed := h.gatewayService.WithOpenAIHTTPBodyRouting(c.Request.Context(), requestPlatform, ingressBodyBytes)
+	c.Request = c.Request.WithContext(routed)
+	if service.OpenAILargeRequestRouted(routed) {
 		reqLog = reqLog.With(zap.Bool("large_request_routing", true), zap.Int("request_body_bytes", ingressBodyBytes))
 	}
 

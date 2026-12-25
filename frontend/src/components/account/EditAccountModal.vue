@@ -2497,6 +2497,7 @@
       </div>
 
       <OpenAIRequestTimezoneField v-if="editingAccount?.platform === 'openai'" v-model="openAIRequestTimezone" />
+      <OpenAIRequestBodyLimitField v-if="editingAccount?.platform === 'openai'" v-model="openAIRequestBodyLimit" />
       <ExtraImageModelsField
         v-if="editingAccount?.platform === 'openai' && editingAccount?.type === 'apikey'"
         v-model:models="extraImageModels"
@@ -4060,6 +4061,8 @@ import QwenPlatformNotice from '@/components/common/QwenPlatformNotice.vue'
 import QwenCacheSettings from './QwenCacheSettings.vue'
 import { applyQwenCacheSettings } from './qwenCacheSettings'
 import OpenAIRequestTimezoneField from '@/components/account/OpenAIRequestTimezoneField.vue'
+import OpenAIRequestBodyLimitField from '@/components/account/OpenAIRequestBodyLimitField.vue'
+import { validOpenAIRequestBodyLimit } from '@/utils/openaiRequestBodyLimit'
 import ExtraImageModelsField from '@/components/account/ExtraImageModelsField.vue'
 import { parseExtraImageModels, readExtraImageModels } from '@/utils/extraImageModels'
 import SIWCAccountSettings from './SIWCAccountSettings.vue'
@@ -5031,6 +5034,7 @@ const excelBPS403GroupOptions = computed(() => [
 ])
 const copilotSDKEnabled = ref(false)
 const openAIRequestTimezone = ref('Asia/Singapore')
+const openAIRequestBodyLimit = ref<number | ''>(0)
 const extraImageModels = ref('')
 const extraImageModelPrefixes = ref('')
 const openaiPassthroughEnabled = ref(false)
@@ -5671,6 +5675,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   prismBrowserModels.value = [...prismSupportedModels]
   copilotSDKEnabled.value = false
   openAIRequestTimezone.value = 'Asia/Singapore'
+  openAIRequestBodyLimit.value = 0
   extraImageModels.value = ''
   extraImageModelPrefixes.value = ''
   openaiPassthroughEnabled.value = false
@@ -5738,6 +5743,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     excelBPS403TargetGroupID.value = typeof targetGroupID === 'number' && Number.isSafeInteger(targetGroupID) && targetGroupID >= 0 ? targetGroupID : ''
     copilotSDKEnabled.value = newAccount.type === 'apikey' && extra?.openai_copilot_sdk === true
     openAIRequestTimezone.value = typeof extra?.openai_request_timezone === 'string' ? extra.openai_request_timezone : 'Asia/Singapore'
+    openAIRequestBodyLimit.value = validOpenAIRequestBodyLimit(extra?.openai_request_body_limit_mib)
+      ? extra.openai_request_body_limit_mib
+      : 0
     extraImageModels.value = readExtraImageModels(extra?.extra_image_models)
     extraImageModelPrefixes.value = readExtraImageModels(extra?.extra_image_model_prefixes)
     openaiPassthroughEnabled.value = extra?.openai_passthrough === true || extra?.openai_oauth_passthrough === true
@@ -6886,6 +6894,10 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
 }
 
 const handleSubmit = async () => {
+  if (editingAccount.value?.platform === 'openai' && !validOpenAIRequestBodyLimit(openAIRequestBodyLimit.value)) {
+    appStore.showError(t('admin.accounts.openai.requestBodyLimitInvalid'))
+    return
+  }
   if (poolModeEnabled.value && !validPoolErrorGuard(poolErrorGuard.value)) {
     appStore.showError(t('admin.accounts.poolErrorGuard.invalid'))
     return
@@ -7567,6 +7579,9 @@ const handleSubmit = async () => {
       const newExtra: Record<string, unknown> = { ...currentExtra }
       if (editingAccount.value.type === 'oauth' && !isSparkShadow.value) newExtra.openai_siwc = siwcEnabled.value
       newExtra.openai_request_timezone = openAIRequestTimezone.value
+      if (openAIRequestBodyLimit.value || 'openai_request_body_limit_mib' in currentExtra) {
+        newExtra.openai_request_body_limit_mib = openAIRequestBodyLimit.value
+      }
       if (editingAccount.value.type === 'apikey') {
         newExtra.extra_image_models = parseExtraImageModels(extraImageModels.value)
         newExtra.extra_image_model_prefixes = parseExtraImageModels(extraImageModelPrefixes.value)

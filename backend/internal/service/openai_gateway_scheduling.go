@@ -584,6 +584,9 @@ func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Con
 	if requireCompact && openAICompactSupportTier(account) == 0 {
 		return "compact_unsupported"
 	}
+	if !openAIAccountBodyFits(ctx, account) {
+		return OpenAIAccountBodyLimitCode
+	}
 	return ""
 }
 

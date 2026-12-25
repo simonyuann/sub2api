@@ -10,6 +10,7 @@ import (
 )
 
 type bulkOpenAISettings struct {
+	requestBodyLimit                  bool
 	requestTimezone                   bool
 	excelBPS                          bool
 	longContextBilling                bool
@@ -21,13 +22,19 @@ type bulkOpenAISettings struct {
 }
 
 func (s bulkOpenAISettings) any() bool {
-	return s.requestTimezone || s.excelBPS || s.longContextBilling || s.ignoreDefaultServiceTierDowngrade || s.endpointCapabilities || s.responsesMode
+	return s.requestBodyLimit || s.requestTimezone || s.excelBPS || s.longContextBilling || s.ignoreDefaultServiceTierDowngrade || s.endpointCapabilities || s.responsesMode
 }
 
 func normalizeBulkOpenAISettings(input *BulkUpdateAccountsInput) (bulkOpenAISettings, error) {
 	var settings bulkOpenAISettings
 	if input == nil {
 		return settings, nil
+	}
+	if _, exists := input.Extra[OpenAIRequestBodyLimitMiBKey]; exists {
+		settings.requestBodyLimit = true
+		if err := validateOpenAIRequestBodyLimit(PlatformOpenAI, input.Extra); err != nil {
+			return settings, err
+		}
 	}
 	if _, exists := input.Extra[openAIRequestTimezoneExtraKey]; exists {
 		settings.requestTimezone = true
@@ -279,6 +286,9 @@ func validateBulkOpenAISettingsTargets(
 			return 0, invalidBulkOpenAITarget(accountID, "account does not exist")
 		}
 
+		if settings.requestBodyLimit && !account.IsOpenAI() {
+			return 0, invalidBulkOpenAITarget(accountID, "request body limits require an OpenAI account")
+		}
 		if settings.requestTimezone {
 			if err := ValidateOpenAIRequestTimezoneExtra(account.Platform, input.Extra); err != nil {
 				return 0, err

@@ -38,13 +38,22 @@ func TestLargeRequestHTTPRouting(t *testing.T) {
 		size             int
 		staged, conflict bool
 		calls            []int64
+		limitMiB         int
+		wantStatus       int
 	}{
-		{"equal", responsesPath, payload, 2 * mib, false, false, []int64{1, 2}},
-		{"over", responsesPath, payload, 2*mib + 1, false, false, []int64{2}},
-		{"chunks", responsesPath, payload, 2*mib + 1, true, false, []int64{2}},
-		{"key conflict", responsesPath, payload, 2*mib + 1, false, true, nil},
-		{"chat", "/v1/chat/completions", chat, 2*mib + 1, false, false, []int64{2}},
-		{"messages", "/v1/messages", chat, 2*mib + 1, false, false, []int64{2}},
+		{"equal", responsesPath, payload, 2 * mib, false, false, []int64{1, 2}, 0, 0},
+		{"over", responsesPath, payload, 2*mib + 1, false, false, []int64{2}, 0, 0},
+		{"chunks", responsesPath, payload, 2*mib + 1, true, false, []int64{2}, 0, 0},
+		{"key conflict", responsesPath, payload, 2*mib + 1, false, true, nil, 0, 0},
+		{"chat", "/v1/chat/completions", chat, 2*mib + 1, false, false, []int64{2}, 0, 0},
+		{"messages", "/v1/messages", chat, 2*mib + 1, false, false, []int64{2}, 0, 0},
+		{"limit exact", responsesPath, payload, mib, false, false, []int64{1, 2}, 1, 0},
+		{"limit smaller than large threshold", responsesPath, payload, mib + 1, false, false, nil, 1, 413},
+		{"limit and allowlist", responsesPath, payload, 2*mib + 1, false, false, nil, 2, 413},
+		{"limit and disjoint key", responsesPath, payload, 2*mib + 1, false, true, nil, 2, 503},
+		{"limit after upload", responsesPath, payload, 2*mib + 1, true, false, nil, 2, 413},
+		{"limit on chat", "/v1/chat/completions", chat, mib + 1, false, false, nil, 1, 413},
+		{"limit on messages", "/v1/messages", chat, mib + 1, false, false, nil, 1, 413},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			accounts := issue715Accounts()
@@ -52,6 +61,9 @@ func TestLargeRequestHTTPRouting(t *testing.T) {
 				accounts[i].Type = service.AccountTypeAPIKey
 				accounts[i].Credentials = map[string]any{"api_key": "fixture"}
 				accounts[i].GroupIDs = []int64{3131}
+				if tc.limitMiB > 0 {
+					accounts[i].Extra = map[string]any{service.OpenAIRequestBodyLimitMiBKey: tc.limitMiB}
+				}
 			}
 			cfg := &config.Config{RunMode: config.RunModeSimple}
 			cfg.Runtime.Role = config.RuntimeRoleGateway
@@ -113,6 +125,12 @@ func TestLargeRequestHTTPRouting(t *testing.T) {
 			}
 			w := send("POST", tc.path, contentType, body)
 			require.Equal(t, tc.calls, upstream.calls(), "status %d: %s", w.Code, w.Body.String())
+			if tc.wantStatus != 0 {
+				require.Equal(t, tc.wantStatus, w.Code, w.Body.String())
+				if tc.wantStatus == 413 {
+					require.Contains(t, w.Body.String(), service.OpenAIAccountBodyLimitMessage)
+				}
+			}
 			if tc.conflict {
 				require.Equal(t, 503, w.Code)
 				require.Contains(t, w.Body.String(), "large_request_unavailable")
