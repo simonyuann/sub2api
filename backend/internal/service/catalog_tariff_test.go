@@ -318,11 +318,11 @@ func TestCatalogStorageQuoteAndExplicitFreeOverride(t *testing.T) {
 	_, billing := catalogBilling(t, edit)
 	gateway := &GatewayService{billingService: billing}
 	result := &ForwardResult{UpstreamModel: "gemini-2.5-pro", CacheStorageTokenHours: 1_000_000}
-	require.Positive(t, gateway.cacheStorageCost(result, "other"))
+	require.Positive(t, gateway.cacheStorageCost(result, "other", time.Time{}))
 	price, configured := gateway.cacheStoragePrice(result, edit.Model)
 	require.True(t, configured)
 	require.Zero(t, price)
-	require.Zero(t, gateway.cacheStorageCost(result, edit.Model))
+	require.Zero(t, gateway.cacheStorageCost(result, edit.Model, time.Time{}))
 }
 
 func TestCatalogFixedRateChannelTimeMatchesPlaza(t *testing.T) {

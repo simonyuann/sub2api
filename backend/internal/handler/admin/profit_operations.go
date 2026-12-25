@@ -12,6 +12,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func (h *ChannelHandler) SetProfitProbe(p *service.UpstreamBillingProbeService) { h.profitProbe = p }
+
 // UpstreamOperations is shared by two independent, read-only admin endpoints.
 func (h *ChannelHandler) ProfitOperations(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
@@ -40,7 +42,9 @@ func (h *ChannelHandler) ProfitOperations(c *gin.Context) {
 	}
 	started := time.Now()
 	out, err := h.profitReports.read(c.Request.Context(), f, func(ctx context.Context, collect bool) (*service.ProfitOperationsSnapshot, error) {
-		if !f.AccountUsage {
+		if f.AccountUsage {
+			ctx = h.channelService.WithProfitKeyUsage(ctx, h.profitProbe, f)
+		} else {
 			h.refreshBoundProviderSpend(ctx, f.From, f.Until, force)
 		}
 		if collect {

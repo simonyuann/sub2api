@@ -8,7 +8,7 @@
         </div>
         <div class="flex flex-wrap gap-2">
           <button v-if="!accountUsage" class="btn btn-secondary" data-testid="refresh-wallet" :disabled="loading" @click="load(true)">{{ t('profitOps.refreshWallet') }}</button>
-          <button class="btn btn-secondary" data-testid="refresh-operations" :disabled="loading" @click="load(false, true)">{{ t('profitOps.refresh') }}</button>
+          <button class="btn btn-secondary" data-testid="refresh-operations" :disabled="loading" @click="refreshCurrent">{{ t('profitOps.refresh') }}</button>
         </div>
       </header>
       <SmartOpsNav v-if="!embedded" />
@@ -45,7 +45,7 @@
           <dl class="grid gap-4 sm:grid-cols-3 lg:grid-cols-6"><div v-for="key in amountKeys" :key="key"><dt class="text-sm text-gray-500">{{ metricLabel(key, snapshot.usage.summary) }}</dt><dd :data-field="key" class="mt-1 break-words text-lg font-semibold tabular-nums">{{ formatMetric(snapshot.usage.summary, key) }}</dd></div></dl>
           <p class="text-sm" data-testid="cost-source">{{ t('profitOps.costSource') }} · {{ sourceLabel(snapshot.usage.summary) }}</p>
           <p v-if="!accountUsage" class="text-xs leading-6 text-gray-500">{{ t('profitOps.subscription') }} {{ snapshot.usage.summary.subscription_requests }} · {{ t('profitOps.deleted') }} {{ snapshot.usage.summary.deleted_account_requests }} · {{ t('profitOps.unknownUpstream') }} {{ snapshot.usage.summary.unknown_upstream_requests }}</p>
-          <p v-if="snapshot.usage.summary.cost_source === 'procurement_coverage'" class="text-xs text-gray-500">{{ t('profitOps.costEvidence', { settled: number(snapshot.usage.summary.covered_reconciled_cost), estimated: number(snapshot.usage.summary.covered_estimated_cost), unknown: number(snapshot.usage.summary.unknown_cost_income), current: snapshot.usage.summary.current_config_requests }) }}</p>
+          <p v-if="snapshot.usage.summary.cost_source === 'procurement_coverage'" class="text-xs text-gray-500">{{ t('profitOps.costEvidence', { observed: number(snapshot.usage.summary.key_usage_cost || 0), settled: number(snapshot.usage.summary.covered_reconciled_cost), estimated: number(snapshot.usage.summary.covered_estimated_cost), unknown: number(snapshot.usage.summary.unknown_cost_income), current: snapshot.usage.summary.current_config_requests }) }}</p>
           <p v-else-if="!accountUsage" class="text-xs text-gray-500">{{ t('profitOps.unknownIncome') }} {{ snapshot.usage.summary.unknown_income_requests }} · {{ t('profitOps.unknownStandard') }} {{ snapshot.usage.summary.unknown_standard_requests }} · {{ t('profitOps.unmeteredZero') }} {{ snapshot.usage.summary.unmetered_zero_records }}<br />{{ t('profitOps.configUpdated') }} {{ snapshot.usage.summary.oldest_config_updated_at || '—' }} → {{ snapshot.usage.summary.latest_config_updated_at || '—' }}</p>
         </section>
         <section class="card space-y-4 p-4">
@@ -122,7 +122,14 @@ function walletText(m: ProfitMetrics) {
  return t(m.cost_source === 'wallet_window' || m.wallet_basis === 'wallet_window' ? 'profitOps.walletWindow' : 'profitOps.walletToday')
 }
 function sourceLabel(m: ProfitMetrics) {
- if (m.cost_source === 'procurement_coverage') return t('profitOps.pricedRequests', { known: m.cost_covered_requests, total: m.requests })
+ if (m.cost_source === 'procurement_coverage') {
+   const sources: string[] = []
+   if (m.key_usage_requests) sources.push(t('profitOps.keySource', { upstream: m.key_usage_requests, local: m.key_local_requests ?? 0 }))
+   if (m.reconciled_requests) sources.push(t('profitOps.settledSource', { count: m.reconciled_requests }))
+   if (m.estimated_requests) sources.push(t('profitOps.estimateSource', { count: m.estimated_requests }))
+   if (!sources.length || m.unknown_cost_requests) sources.push(t('profitOps.pricedRequests', { known: m.cost_covered_requests, total: m.requests }))
+   return sources.join(' · ')
+ }
  if (m.cost_source === 'account_procurement') return t('profitOps.accountProcurementSource')
  if (m.cost_source === 'account_usage') return t('profitOps.accountUsageCost')
  if (m.requests === 0) return '—'
@@ -162,7 +169,19 @@ async function load(forceWallet = false, forceReport = false) {
  }
  finally { if(alive && request===id) loading.value=false }
 }
-function apply() { const a=new Date(from.value), b=new Date(until.value); if(!Number.isFinite(a.getTime())||!Number.isFinite(b.getTime())||b<=a||b.getTime()-a.getTime()>32*86400000){error.value=t('profitOps.invalidRange');return} applied.value={...draft.value,from:a.toISOString(),until:b.toISOString(),page:1};void load() }
+let liveWindow = !props.scope?.until || Math.abs(Date.now() - new Date(initial.until).getTime()) < 60000
+function refreshCurrent() {
+ if (liveWindow) {
+   const now = new Date()
+   const prior = new Date(applied.value.until)
+   if (prior.toDateString() === now.toDateString()) {
+     applied.value = { ...applied.value, until: now.toISOString() }
+     until.value = local(now)
+   }
+ }
+ void load(false, true)
+}
+function apply() { const a=new Date(from.value), b=new Date(until.value); if(!Number.isFinite(a.getTime())||!Number.isFinite(b.getTime())||b<=a||b.getTime()-a.getTime()>32*86400000){error.value=t('profitOps.invalidRange');return} liveWindow=false; applied.value={...draft.value,from:a.toISOString(),until:b.toISOString(),page:1};void load() }
 function selectTimeRange(preset: typeof timePresets[number]) {
  let end = new Date()
  let start = new Date(end)
@@ -193,6 +212,7 @@ function selectTimeRange(preset: typeof timePresets[number]) {
    }
    break
  }
+ liveWindow = ['today', 'thisWeek', 'thisMonth'].includes(preset)
  applied.value = { ...draft.value, from: start.toISOString(), until: end.toISOString(), page: 1 }
  from.value = local(start)
  until.value = local(end)

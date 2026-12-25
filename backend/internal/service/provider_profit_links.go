@@ -18,10 +18,11 @@ var (
 // This projection deliberately excludes connection details, credentials and raw
 // observations. Null spend is unknown; it is not a zero or verified event cost.
 type ProviderProfitLink struct {
-	CostMode     string `json:"cost_mode"`
-	ProviderID   int64  `json:"provider_id"`
-	ProviderName string `json:"provider_name"`
-	SiteType     string `json:"site_type"`
+	CNYPerUnit   *float64 `json:"cny_per_unit,omitempty"`
+	CostMode     string   `json:"cost_mode"`
+	ProviderID   int64    `json:"provider_id"`
+	ProviderName string   `json:"provider_name"`
+	SiteType     string   `json:"site_type"`
 	// AuthMode identifies credential-less key_probe providers in this list;
 	// their wallet balance stays on the provider record itself (this
 	// projection deliberately does not expose balance values).
@@ -48,13 +49,18 @@ type ProviderProfitLinkPage struct {
 }
 
 type ProviderProfitLinkMutation struct {
-	CostMode  *string `json:"cost_mode,omitempty"`
-	ChannelID int64   `json:"channel_id"`
-	Revision  int64   `json:"revision"`
-	Confirm   bool    `json:"confirm"`
+	// Zero clears the override. Omission preserves it.
+	CNYPerUnit *float64 `json:"cny_per_unit,omitempty"`
+	CostMode   *string  `json:"cost_mode,omitempty"`
+	ChannelID  int64    `json:"channel_id"`
+	Revision   int64    `json:"revision"`
+	Confirm    bool     `json:"confirm"`
 }
 
 func (m ProviderProfitLinkMutation) Validate(providerID int64) error {
+	if v := m.CNYPerUnit; v != nil && (math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 || *v > 1e6) {
+		return ErrProviderProfitLinkValidation
+	}
 	if m.CostMode != nil && *m.CostMode != "estimate" && *m.CostMode != "wallet" {
 		return ErrProviderProfitLinkValidation
 	}

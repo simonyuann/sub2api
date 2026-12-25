@@ -13,7 +13,7 @@ import (
 
 // Select individual public fields; never select raw metrics, dashboard account,
 // observations' errors, URL, key provenance, or encrypted credentials.
-const providerProfitLinkSelect = `SELECT l.cost_mode,p.id,p.name,p.site_type,p.auth_mode,c.id,c.name,l.revision,p.observed_at,p.status,
+const providerProfitLinkSelect = `SELECT l.cny_per_unit,l.cost_mode,p.id,p.name,p.site_type,p.auth_mode,c.id,c.name,l.revision,p.observed_at,p.status,
  CASE WHEN jsonb_typeof(p.metrics->'today_spend')='number' THEN p.metrics->>'today_spend' END,
  CASE WHEN jsonb_typeof(p.metrics->'total_spend')='number' THEN p.metrics->>'total_spend' END,
  CASE WHEN p.metrics->>'currency' IN ('USD','CNY','quota_units') THEN p.metrics->>'currency' ELSE '' END
@@ -21,7 +21,7 @@ const providerProfitLinkSelect = `SELECT l.cost_mode,p.id,p.name,p.site_type,p.a
 
 func scanProviderProfitLink(row interface{ Scan(...any) error }) (*service.ProviderProfitLink, error) {
 	var v service.ProviderProfitLink
-	err := row.Scan(&v.CostMode, &v.ProviderID, &v.ProviderName, &v.SiteType, &v.AuthMode, &v.ChannelID, &v.ChannelName, &v.Revision, &v.ObservedAt, &v.Status, &v.Metrics.TodaySpend, &v.Metrics.TotalSpend, &v.Metrics.Currency)
+	err := row.Scan(&v.CNYPerUnit, &v.CostMode, &v.ProviderID, &v.ProviderName, &v.SiteType, &v.AuthMode, &v.ChannelID, &v.ChannelName, &v.Revision, &v.ObservedAt, &v.Status, &v.Metrics.TodaySpend, &v.Metrics.TotalSpend, &v.Metrics.Currency)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, service.ErrProviderProfitLinkNotFound
 	}
@@ -103,8 +103,10 @@ func (r *channelRepository) SetProviderProfitLink(ctx context.Context, id int64,
 		if m.CostMode != nil {
 			costMode = *m.CostMode
 		}
-		if m.ChannelID != channel || m.CostMode != nil {
-			_, err = tx.ExecContext(ctx, `UPDATE provider_profit_links SET channel_id=$2,cost_mode=$3,revision=revision+1 WHERE provider_id=$1`, id, m.ChannelID, costMode)
+		if m.ChannelID != channel || m.CostMode != nil || m.CNYPerUnit != nil {
+			_, err = tx.ExecContext(ctx, `UPDATE provider_profit_links SET channel_id=$2,cost_mode=$3,
+ cny_per_unit=CASE WHEN $4::numeric IS NULL THEN cny_per_unit ELSE NULLIF($4::numeric,0) END,
+ revision=revision+1 WHERE provider_id=$1`, id, m.ChannelID, costMode, m.CNYPerUnit)
 			if isUniqueViolation(err) {
 				return service.ErrProviderProfitLinkConflict
 			}

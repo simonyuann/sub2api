@@ -18,6 +18,7 @@ export interface ProfitMetrics {
  saved_multiplier_requests: number; default_multiplier_requests: number; saved_stats_base_requests: number; standard_base_fallback_requests: number
  subscription_requests: number; deleted_account_requests: number; samples: number; unknown_samples: number
  unknown_cost_income?: number; current_config_requests?: number
+ key_usage_cost?: number; key_usage_requests?: number; key_local_requests?: number
  cost_source?: 'procurement_coverage' | 'account_usage' | 'account_procurement' | 'estimate' | 'wallet_today' | 'wallet_window' | 'wallet_unavailable' | 'wallet_not_split' | 'wallet_currency' | 'mixed'
  wallet_basis?: 'wallet_today' | 'wallet_window'
  wallet_currency?: string | null
@@ -41,6 +42,7 @@ export async function readProfitOperations( params: OperationsQuery, signal?: Ab
 }
 export interface ProfitProvider extends Pick<MatureProvider, 'site_type' | 'status' | 'observed_at' | 'revision'> {
   cost_mode?: 'estimate' | 'wallet'
+  cny_per_unit?: number | null
   auth_mode?: 'token' | 'password' | 'key_probe'
   provider_id: number
   provider_name: string
@@ -52,8 +54,8 @@ export interface ProfitProviderPage { items: ProfitProvider[]; total: number; pa
 export async function listProfitProviders(page: number, signal?: AbortSignal) {
   return (await apiClient.get<ProfitProviderPage>('/admin/profit-operations/providers', { params: { page, page_size: 20 }, signal })).data
 }
-export async function linkProfitChannel(providerId: number, channelId: number, revision: number, costMode?: 'estimate' | 'wallet') {
-  await apiClient.put(`/admin/providers/${providerId}/profit-channel`, { channel_id: channelId, revision, confirm: true, ...(costMode ? { cost_mode: costMode } : {}) })
+export async function linkProfitChannel(providerId: number, channelId: number, revision: number, costMode?: 'estimate' | 'wallet', cnyPerUnit?: number) {
+  await apiClient.put(`/admin/providers/${providerId}/profit-channel`, { channel_id: channelId, revision, confirm: true, ...(costMode ? { cost_mode: costMode } : {}), ...(cnyPerUnit != null ? { cny_per_unit: cnyPerUnit } : {}) })
 }
 export type ProfitDates = Pick<OperationsQuery, 'from' | 'until'>
 export interface ProfitSyncStatus { status: 'running' | 'succeeded' | 'failed'; matched?: number; unmatched?: number; reason?: string }

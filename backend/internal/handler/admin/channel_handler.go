@@ -19,6 +19,7 @@ import (
 
 // ChannelHandler handles admin channel management
 type ChannelHandler struct {
+	profitProbe       *service.UpstreamBillingProbeService
 	profitJobs        providerProfitJobs
 	profitReports     profitReportCache
 	providerCancel    context.CancelFunc

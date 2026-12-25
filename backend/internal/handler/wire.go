@@ -65,6 +65,9 @@ func ProvideAdminHandlers(
 ) *AdminHandlers {
 	userHandler.SetAutoCredit(autoCredit)
 	accountHandler.SetUpstreamBillingProbeService(upstreamBillingProbe)
+	if channelHandler != nil {
+		channelHandler.SetProfitProbe(upstreamBillingProbe)
+	}
 	accountHandler.SetOllamaCloudUsageService(ollamaCloudUsage)
 	accountHandler.SetCodexTicketSettings(settingService)
 	accountHandler.SetOpenAIGatewayService(openAIGatewayService)

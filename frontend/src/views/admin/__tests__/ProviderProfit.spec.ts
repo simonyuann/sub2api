@@ -197,3 +197,67 @@ it('verifies target identity and link revision, requires fresh confirmation afte
   expect(put).toHaveBeenLastCalledWith('/admin/providers/4/profit-channel', { channel_id: 42, revision: 4, confirm: true }); expect(links.get('[role="status"]').text()).toBe(enChannels.saved)
   expect(links.get('[data-testid="provider-link-4"]').text()).toContain('Legacy West #42'); expect(post).not.toHaveBeenCalled(); w.unmount()
 })
+
+it('saves and clears the CNY purchase price for a linked key without editing other providers', async () => {
+  const data = readPage()
+  const target = data.items[0]!
+  Object.assign(target, { auth_mode: 'key_probe', cost_mode: 'estimate' })
+  readProviders = async () => data
+  const w = open('zh')
+  await flushPromises()
+  await w.get('[data-testid="open-channel-manager"]').trigger('click')
+  await flushPromises()
+  expect(w.findAll('[data-testid="profit-rate"]')).toHaveLength(1)
+  const panel = () => w.get('[data-testid="provider-link-4"]')
+  const save = async (value: string, mode: 'estimate' | 'wallet') => {
+    const revision = target.revision
+    const amount = Number(value)
+    put.mockImplementationOnce(async () => {
+      Object.assign(target, { cost_mode: mode, cny_per_unit: amount || null, revision: revision + 1 })
+      return { data: target }
+    })
+    await panel().get('[data-testid="profit-rate"]').setValue(value)
+    await panel().get('form').trigger('submit')
+    await flushPromises()
+    expect(put).toHaveBeenLastCalledWith('/admin/providers/4/profit-channel', {
+      channel_id: 17, revision, confirm: true, cost_mode: mode, cny_per_unit: amount
+    })
+    expect((panel().get('[data-testid="profit-rate"]').element as HTMLInputElement).value).toBe(value)
+    expect(w.get('[data-testid="provider-links"]').text()).toContain(zhChannels.saved)
+  }
+  await save('1', 'estimate')
+  expect(panel().get('option[value="wallet"]').attributes('disabled')).toBeUndefined()
+  put.mockImplementationOnce(async () => {
+    Object.assign(target, { cost_mode: 'wallet', revision: 5 })
+    return { data: target }
+  })
+  await panel().get('select').setValue('wallet')
+  await flushPromises()
+  expect(put).toHaveBeenLastCalledWith('/admin/providers/4/profit-channel', {
+    channel_id: 17, revision: 4, confirm: true, cost_mode: 'wallet'
+  })
+  await save('', 'estimate')
+  expect(panel().get('option[value="wallet"]').attributes('disabled')).toBeDefined()
+  expect(post).not.toHaveBeenCalled()
+  w.unmount()
+})
+
+it('shows provider and local counts separately alongside estimated costs', async () => {
+  snapshot = q => {
+    const data = readSnapshot(q)
+    data.currency = 'CNY'
+    for (const row of [data.usage.summary, ...data.usage.rows]) {
+      Object.assign(row, { cost_source: 'procurement_coverage', key_usage_requests: 3,
+        key_local_requests: 1, key_usage_cost: 5.25, estimated_requests: 1, covered_estimated_cost: 1 })
+    }
+    return data
+  }
+  const w = open('zh')
+  await flushPromises()
+  for (const el of [w.get('[data-testid="profit-summary"]'), w.get('[data-testid="profit-drilldown"] tbody tr')]) {
+    const text = el.get('[data-testid="cost-source"]').text()
+    expect(text).toContain('上游实扣 3 笔，本站 1 笔')
+    expect(text).toContain('估算 1 笔')
+  }
+  w.unmount()
+})
